@@ -1,0 +1,217 @@
+# ============================================================================
+# bilibili-knowledge-base 配置文件
+# ----------------------------------------------------------------------------
+# 用法：复制本文件为 config.yaml（与本文件同级），然后只改下面标记为
+#       【需要你填写】的几项，其余保持默认即可。
+#
+# 也完全可以不改文件：用环境变量覆盖任意一项，
+#   规则是 BILIKB_ + 字段名大写，例如 BILIKB_DATA_ROOT、BILIKB_LLM_API_KEY
+#
+# 路径写法四种都支持，会自动展开：
+#   D:/B站知识库     （推荐，正斜杠不用转义）
+#   D:\\B站知识库    （反斜杠需双写）
+#   ~/bilibili-knowledge-base
+#   %USERPROFILE%/bilibili-knowledge-base   （Windows 环境变量）
+#
+# 注意：config.yaml 含个人路径，已在 .gitignore 中。
+#       分发/迁移 skill 时只带本示例文件，不要带 config.yaml。
+# ============================================================================
+
+
+# ============================================================================
+# 一、必填项（只有这三项需要你动手）
+# ============================================================================
+
+# 【需要你填写】数据存储根目录
+# 下载的视频、音频、转录文本、总结、知识库、数据库都放在它下面
+# 建议放在空间充足的盘，例如 D:/B站知识库
+data_root: D:/B站知识库
+
+# 【需要你填写】B 站登录 Cookies 文件路径（Netscape 格式 .txt）
+# 作用：获取 UP 主视频列表、订阅更新需要登录态
+# 获取方式：浏览器装插件「Get cookies.txt LOCALLY」→ 登录 bilibili.com → 导出
+# 注意：SESSDATA 约 1 个月过期，过期后需重新导出
+# 只下载单个视频（已知 BV 号）时可以留空
+cookies_file: ""
+
+# 【需要你填写】LLM API Key（用于自动生成结构化总结）
+# 强烈建议留空，改用环境变量 BILIKB_LLM_API_KEY 注入，避免密钥随文件泄露
+# 留空且不配环境变量时：只生成 prompt 文件，由当前对话的 AI 来整理总结
+llm_api_key: ""
+
+
+# ============================================================================
+# 二、存储子目录（留空 = 自动放在 data_root 下）
+# ============================================================================
+
+download_dir: null        # 视频下载目录，留空 = <data_root>/downloads
+audio_dir: null           # 音频目录，留空 = <data_root>/audio
+transcript_dir: null      # 转录文本目录，留空 = <data_root>/transcripts
+summary_dir: null         # 总结目录，留空 = <data_root>/summaries
+database_path: null       # SQLite 数据库路径，留空 = <data_root>/bilibili_kb.db
+
+
+# ============================================================================
+# 三、空间与清理
+# ============================================================================
+
+# 处理完成后是否保留原视频
+# true  = 保留（默认）。全流程跑完视频仍在，方便回看/二次处理
+# false = 删除，只留音频与文字稿
+# 临时覆盖：命令行 --keep-video / --no-keep-video
+keep_video: true
+
+
+# ============================================================================
+# 四、字幕引擎（原 bilibili-content-processor，已整包并入 engine/）
+#     取字幕的第一选择；只有"确实没有官方字幕"才会往下走 Whisper
+# ============================================================================
+
+subtitle:
+  enabled: true
+
+  # 输出格式。KB 的文字稿统一是 markdown，不要再加 srt/txt，否则产物会散落
+  formats: [markdown]
+
+  # 必须为 false：引擎默认按 UP 主建子目录，会导致产物探测找不到文件
+  organize_by_uploader: false
+
+  # 串行处理。B 站对高频请求敏感，字幕重在准确不在快
+  concurrency: 1
+
+  # Cookie 失效时是否允许用游客身份继续（默认 false：停下等你决定）
+  # 临时覆盖：命令行 --allow-guest
+  allow_guest: false
+
+  # 引擎日志级别：ERROR 只报错；排查字幕问题时临时改 INFO 可看到选轨/重试细节
+  log_level: ERROR
+
+  validation:
+    enabled: true
+    # 第一层：异常检测
+    min_subtitle_count: 20
+    max_repeat_ratio: 0.5
+    max_garbled_ratio: 0.3
+    max_line_length: 100
+    # 第二层：时长比例校验（判断是否串轨）
+    duration_enabled: true
+    duration_upper_ratio: 0.15
+    duration_upper_min_sec: 12
+    min_duration_sec: 5
+    # 第三层：关键词匹配（过低则标记"需人工确认"，但仍然采用）
+    keyword_threshold: 0.1
+    keyword_source: title
+
+  retry:
+    enabled: true
+    max_attempts: 3
+    base_delay_sec: 10.0
+    exponential: true
+    max_delay_sec: 120.0
+
+
+# ============================================================================
+# 五、语音转写（Whisper）—— 只有没有官方字幕时才用得到
+# ============================================================================
+
+# 模型大小：tiny(40MB) / base(150MB) / small(500MB) / medium(1.5GB) / large-v3(3GB)
+# 越大越准越慢，中文推荐 base 起步
+whisper_model: base
+
+# 计算设备：留空 = 自动检测；cuda = NVIDIA 显卡；cpu = 强制 CPU
+whisper_device: ""
+
+# 计算精度：float16（GPU 加速）/ int8（CPU 低内存）
+whisper_compute_type: float16
+
+
+# ============================================================================
+# 六、LLM 总结
+# ============================================================================
+
+# 是否调用外部 LLM API 自动整理
+# false = 只生成 prompt 文件，交给对话里的 AI 处理（不花钱、不用配 Key）
+use_external_llm: false
+
+# 服务商：minimax / openai（OpenAI 兼容格式，适用于 DeepSeek、Moonshot 等）
+llm_provider: minimax
+
+# API 地址，任何 OpenAI 兼容接口都可填对应 base URL
+llm_api_base: https://api.minimax.chat/v1
+
+# 模型名，取决于服务商
+llm_model: MiniMax-Text-01
+
+# OpenAI 备用 Key（llm_provider: openai 时使用，也可用环境变量 OPENAI_API_KEY）
+openai_api_key: ""
+openai_model: gpt-3.5-turbo
+
+
+# ============================================================================
+# 七、防限流（B 站 412）
+# ============================================================================
+
+# 单次会话最多处理多少个视频
+# 订阅博主时建议调小到 5，避免触发限流
+max_downloads_per_session: 20
+
+# 两次下载之间的间隔（秒）
+download_delay: 5
+
+# 检查订阅博主时，两个请求之间的间隔（秒）
+check_creator_interval: 2
+
+# 订阅博主的默认检查频率（秒），86400 = 每天一次
+default_update_frequency: 86400
+
+# 下载并发与间隔控制
+download:
+  # 当前统一串行（B 站 412 限流敏感，字幕重在准确不在快）。
+  # 该值保留仅作将来放开的开关，现在即便调大也不会并发。
+  max_concurrent: 1
+  global_interval: 1.0        # 全局请求间隔（秒）
+  per_creator_interval: 3.0   # 同一博主的请求间隔（秒）
+
+# Whisper 超时控制（秒）
+# 实际超时 = 视频时长 × timeout_multiplier，并限制在 [min_timeout, max_timeout]
+processing:
+  timeout_multiplier: 1.5
+  default_timeout: 900        # 10 分钟视频 → 900 秒
+  min_timeout: 300
+  max_timeout: 1800
+
+
+# ============================================================================
+# 八、外部工具（留空 = 自动探测，一般不用管）
+# ============================================================================
+
+# FFmpeg 可执行文件路径
+# 自动探测顺序：PATH → 系统常见安装位置 → 兄弟 skill 自带的 ffmpeg-static
+# 探测不到时才需要手动填，例如 Windows: C:/Users/你/AppData/Local/Microsoft/WinGet/...
+ffmpeg_path: ""
+
+# yt-dlp 路径（下载失败时的备用通道）
+# 留空时先找 PATH，找不到会自动回退到 `python -m yt_dlp`
+yt_dlp_path: ""
+
+# Node.js 路径（仅下载 fallback 需要；取字幕已改为进程内调用，不再经 node）
+node_path: ""
+# ============================================================================
+# 十、文件命名模板
+# 可用变量：{bvid} BV号 / {safe_title} 清理后的标题 / {creator_name} UP主名
+#          {publish_date} 发布日期 YYYYMMDD / {ext} 扩展名
+# 建议保留 {bvid}，便于和数据库对应
+# ============================================================================
+
+file_naming:
+  video: "{safe_title}_{bvid}.mp4"
+  audio_extracted: "{bvid}.mp3"
+  audio_stream: "{safe_title}_{bvid}.{ext}"
+  transcript_raw: "{bvid}_raw.md"
+  summary: "{safe_title}_{bvid}.md"
+
+
+# ============================================================================
+# 改完之后，跑一次自检确认没问题：
+#   python scripts/run.py --doctor
+# ============================================================================

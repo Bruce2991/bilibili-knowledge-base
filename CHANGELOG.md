@@ -1,0 +1,294 @@
+# Changelog
+
+所有版本更新记录，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
+
+---
+
+## [0.6.4] - 2026-10-11 — 视频发现双逻辑（主/备自动切换）
+
+修复"博主视频发现"被 B 站风控单点卡死的问题。原先只走 `bilibili_api` 的 WBI 签名
+接口，一旦该接口被 WAF 拦 412，本轮该博主就完全发现不到新视频，只能等下个周期。
+
+### 新增
+- **`get_creator_videos` 改为"主逻辑 + 备选逻辑"前后备选**：
+  - **主逻辑**：`bilibili_api` 的 `User.get_videos`（WBI 签名，官方结构化接口），
+    绝大多数博主走这条
+  - **备选逻辑**：新增 `_get_creator_videos_direct`，直连非 WBI 接口
+    `x/space/arc/search`（urllib + cookies，20s 超时）。实战中在主逻辑被 412
+    拦截时，该接口仍能正常返回视频列表
+  - 主逻辑**异常 / 超时 / 返回空**时自动换备选；任一逻辑成功即返回
+  - 两条都失败才按 `3s → 6s → 12s` 指数退避重试（最多 3 次），最终返回空列表
+- 两条逻辑返回的视频字典结构完全一致（`bvid` / `title` / `description` /
+  `publish_time` / `duration` / `view_count` / `uid` / `author`），下游入队无差别
+- 关键路径带 `[主逻辑]` / `[备选arc/search]` 前缀日志，便于判断实际走的是哪条路
+
+### 说明
+- 本次只影响"发现"这一步，**未改动**队列、字幕、下载等既有逻辑
+- 备选逻辑仅用标准库 `urllib`，不新增任何依赖
+
+---
+
+## [0.6.3] - 2026-10-10 — 环境引导加固（镜像回退 + torch 复用）
+
+这一版只动 `scripts/run.py`（引导器），不影响业务逻辑，目标是让"装环境"这一步
+在**网络受限**和**已有 CUDA torch** 的机器上都能一次成功。
+
+### 新增
+- **pip 镜像源回退链**：`run.py` 装依赖时不再死磕单一源。顺序为
+  `BILIKB_PIP_INDEX`（环境变量覆盖）→ 用户 pip 配置 → 内置回退列表
+  （官方 PyPI / 阿里云 / 腾讯云）。前一个源失败自动换下一个，
+  成功时打印 `installed via <url>` 便于排查
+- **`--reuse-system-packages`**：显式要求复用系统解释器里已装的包
+- **`--install-ml` 自动找 torch**：若当前基础解释器没有 torch，
+  会自动在常见位置搜索"装了 torch 的解释器"（`find_python_with_torch`），
+  找到就地复用，避免重复下载数 GB 的 CUDA 轮子
+
+### 修复
+- **基础解释器本身在 venv 目录内会被误删**：rebuild venv 时若 `base_python`
+  指向 venv 自己，会把自己删掉。现已加守卫，自动回退到 `sys.executable`
+- **venv 与基础解释器大版本不一致时无法复用二进制包**：例如 venv 是
+  Python 3.13（cp313）而系统 torch 是 cp312，二进制包**不能跨版本共享**，
+  强行复用会 `ImportError`。现在检测到版本不一致时改为直接使用基础解释器，
+  并把该路径记入 `python-env.txt`，后续调用统一走它
+- **`ensure_venv` 在可复用时仍触发重建**：旧逻辑一旦版本不匹配就重建 venv，
+  而重建要删掉上千个文件（会被安全删除策略拦下）。现在优先尝试
+  `.pth` 桥接（`_bridge_system_packages`），成功即不再重建
+
+---
+
+## [0.6.2] - 2026-10-10 — 冒烟测试 + 失败任务重试
+
+### 新增
+- **`tests/smoke.py` 冒烟测试**：19 个用例，覆盖 YAML 解析（两条路径）、标量序列化、
+  配置读写往返、建库建表、入队去重、失败任务重试、字幕归档、退出码契约、
+  `--dry-run` 无副作用、依赖缺失提示等。
+  **全程使用临时目录**，不碰真实配置与数据；纯标准库，不联网也能跑：
+  `python tests/smoke.py`（`-v` 打印断言，`-k 关键字` 过滤）
+- **`--retry-failed` / `--retry-limit`**：把队列中 `permanent_failed` 的任务重置为
+  `pending`（清空 `retry_count` / `error_message` / 时间字段），使其重新可被处理。
+  可跟 BV 号限定范围，配合 `--dry-run` 只预览不改库
+
+### 修复
+- **FFmpeg 装好了却探测不到**（重要）：winget 安装的实际层级是
+  `WinGet\Packages\<包名>\<ffmpeg-版本>\bin\ffmpeg.exe`（两层），
+  而探测只匹配一层，也没覆盖 winget 建的 `WinGet\Links` shim 目录，
+  导致 `winget install Gyan.FFmpeg` 之后 `--doctor` 仍报"未找到 ffmpeg"
+- **`--queue-status` 的 `failed` 漏统计 `permanent_failed`**：队列里明明躺着 12 条
+  永久失败任务，却显示 `failed=0`。现在 `failed` 计入两者，并额外暴露
+  `permanent_failed` 字段
+- **CRLF 配置文件写回时丢失 `\r`**：`--config-set` 在 CRLF 文件上会把被改的那一行
+  变成 LF，造成同一文件换行风格混杂
+- **`run.py --print-python` 输出不纯净**：该参数承诺"只输出解释器路径供 agent 解析"，
+  但 bootstrap 失败时会往 stdout 混入多行日志。现在细节改走 stderr，stdout 恒为一行
+
+---
+
+## [0.6.1] - 2026-10-10 — 全量回归测试后的修复
+
+对 v0.6.0 做了一轮命令级实测（环境自检、配置读写、入队、检查更新、队列处理、
+URL 解析、退出码、数据完整性），修掉测出的 5 个问题。
+
+### 修复
+- **`--config-set` 会吞掉行尾注释**（重要）：形如
+  `download_dir: null        # 视频下载目录` 的行，写入新值后注释消失。
+  原因是替换正则只捕获到 `#` 之前的整段。现在把行尾空格与注释一起保留，
+  嵌套键（如 `download.max_concurrent`）同样适用
+- **`--config-set` / `--init-config` 会改写整个文件的换行符**（重要）：
+  在 Windows 上写回后，原本 LF 的文件会整份变成 CRLF，
+  导致 git diff 显示全文件变更。现在用 `newline=""` 读写，沿用原文件换行风格
+- **`--config-set` 给所有字符串加引号**：`whisper_model: base` 被写成
+  `whisper_model: 'base'`，与手写模板风格不一致、反复修改越来越乱。
+  现在只在**确有必要**时加引号（YAML 指示符开头、含 `: ` 或 ` #`、
+  会被隐式解析成布尔/数字的字面量）；路径类值仍恒加引号以求稳
+
+### 改进
+- **缺少 `bilibili_api` 时的提示不可执行**：只说
+  `No module named 'bilibili_api'`，用户不知道要装什么。现已改用 `require()`
+  给出 `pip install bilibili-api-python`
+- **`--check-updates` 把"检查失败"说成"没有发现新视频"**：依赖缺失或接口限流时
+  一个视频都抓不到，却回报"没有发现新视频"，用户会误以为博主真的没更新。
+  现在会区分两种情况并在输出中体现：
+  - 人读输出：单独列出检查失败的博主
+  - JSON 输出：新增 `checked_ok` 字段（`false` 表示结果不可信）与 `errors` 数组
+
+### 文档
+- `SKILL.md`「已知限制」第 4 条不再写死本机数据量（原写"原有 171 条视频"），
+  改为对升级场景的通用描述
+- `INSTALL.md` / `MIGRATION.md` 的示例命令统一改为 `scripts/run.py`
+  （原先直接调 `bilibili_knowledge_base.py`，会跳过自动建环境这一步）；
+  示例 UID 换为占位符 `123456`
+- `SKILL.md` 中 agent 参考代码改用 `scripts/run.py --json`
+
+---
+
+## [0.6.0] - 2026-10-10 — YAML 配置 + 对话式安装
+
+面向「由 AI 在对话中完成安装与配置」的改造。详见 [README.md](README.md) 与
+[SKILL.md](SKILL.md#首次使用ai-引导式初始化)。
+
+### 新增
+- **配置改为 YAML**：`config.yaml` / `config.example.yaml`，中文注释与配置项写在一起。
+  旧的 `config.json` 仍可继续读取（自动兼容），同目录下 YAML 优先
+- **内置极简 YAML 解析器**：未安装 PyYAML 的机器也能正常读取配置；
+  装了 PyYAML 时自动优先使用（两条路径均已验证）
+- **`scripts/run.py` 自举入口**：自动选择/创建 `venv`、自动安装 `requirements-core.txt`、
+  自动转发命令与退出码。AI 与用户均只需一条命令
+  - `--install-ml` 安装语音转写依赖；`--print-python` 输出解释器路径；
+    `--no-bootstrap` 跳过环境准备
+  - 能识别"从别的机器拷来的坏 venv"（探活失败自动重建）
+- **`--config-get` / `--config-set`**：让 AI 安全地逐项读写配置，不必手写 YAML；
+  写入时保留原文件注释，支持自动类型识别与密钥脱敏
+- **`--print-template`**：输出带中文注释的配置模板原文
+- `requirements` 拆分的 install 说明确移到 `README.md` / `INSTALL.md`
+
+### 修复
+- **`--subtitle-only` 字幕通道失效**（重要）：`bilibili-content-processor` 自 v1.0.0 起
+  已从 Node 重构为纯 Python，`process.js` 被移除，导致字幕通道完全不可用。
+  现在会自动探测 CP 形态并选用正确入口：`scripts/run.cmd|run.sh` >
+  `python -m bilibili_processor` > 旧版 `node process.js`；
+  结果按 CP 的 JSON 契约判断（`ok` / `result.success`），不再解析 emoji 与中文关键字
+- **Windows 路径序列化产生非法 YAML 转义**：`normpath` 后的 `D:\我的B站库`
+  用双引号包裹会让 PyYAML 直接报错。改为统一正斜杠 + 单引号
+- `requirements-*.txt` 改为 ASCII-only：中文 Windows 下 pip 用 GBK 解码
+  requirements 文件，中文注释会导致 pip 崩溃
+- `--doctor` 中"未找到 config.json"的提示文案更新为 config.yaml
+
+### 适配
+- 对齐 WorkBuddy skill 规范（`name` / `description` / `user-invocable` / `version`），
+  已实测安装于 `~/.workbuddy/skills/bilibili-knowledge-base` 并可用
+- `python-env.txt` 改为运行时由 `run.py` 自动生成，不再预置（避免带入本机路径）
+
+---
+
+## [0.5.0] - 2026-10-09 — 跨环境迁移优化
+
+面向「从 QClaw/OpenClaw 迁移到其他 OpenClaw 类产品或新机器」的专项改造。
+详见 [MIGRATION.md](MIGRATION.md)。
+
+### 新增
+- **`--doctor` 环境自检**：一次性报告 Python/平台、配置文件位置、data_root 可写性、
+  ffmpeg/yt-dlp/node/CP 探测结果、可选依赖、cookies 剩余有效期、数据库状态，
+  并把问题区分为「阻断问题」与「警告」两类
+- **`--json` 结构化输出**：stdout 输出纯净 JSON + 退出码（0 成功 / 1 失败），
+  agent 层无需再从 stderr grep `error_type`
+- **`--init-config`**：派生脱敏的 `config.yaml`（完整保留中文注释，`--force` 覆盖）
+- **`--dry-run`**：只打印生效配置与将执行的操作，不下载不写库
+- **`--no-log-file`**：关闭日志双写
+- **全量环境变量支持**：任何字段都可用 `BILIKB_*` 覆盖；新增 `OPENAI_API_KEY` /
+  `MINIMAX_API_KEY` / `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY` 通用别名
+- **密钥脱敏**：`--doctor` 中 API Key 显示为 `sk-c********7z9E`
+- **日志双写**：终端 + `<data_root>/logs/YYYY-MM-DD.log`，便于排查 cron 任务
+- 新增 `ffmpeg_path` / `yt_dlp_path` / `node_path` 三个外部工具配置项
+- 新增 `requirements-core.txt`（<5MB）与 `requirements-ml.txt`（~800MB）依赖分级
+- 新增 `setup.sh` / `setup.ps1` 一键安装脚本、`MIGRATION.md` 迁移指南、`.gitignore`
+
+### 修复（可移植性）
+- **顶层 `import whisper` 导致无 ML 依赖环境全线崩溃** —— 改为按需延迟导入，
+  `whisper`/`torch`/`requests`/`bilibili_api` 仅在真正使用时加载，
+  缺失时返回可执行的安装提示而非 ImportError
+- 移除硬编码 `C:\Users\<user>\AppData\...\Python39\Scripts\yt-dlp.exe`
+- 移除硬编码 `C:\Users\<user>\.qclaw\...` 与 `~/.qclaw/...` 产品专属 skill 路径，
+  改为相对 skill 目录自动探测兄弟 skill
+- FFmpeg 探测覆盖 macOS（`/opt/homebrew/bin`）与 Linux（`/usr/bin` 等），
+  此前仅覆盖 Windows Winget
+- yt-dlp 新增 `python -m yt_dlp` 回退（pip 装到 venv 时 `which` 常找不到）
+- **Windows 中文环境 GBK 编码导致 `UnicodeEncodeError` 静默失败** —— 启动即强制 UTF-8
+- **`config.json` 不存在时 `file_config` 未定义触发 NameError** —— 默认值完整声明 + 安全降级
+- `data_root` 默认从「当前工作目录」改为用户数据目录，
+  修复旧版在 skill 安装目录生成 0 字节 `bilibili_kb.db` 的污染问题
+- 修复 `main()` 内局部 `import sys` 遮蔽全局 `sys` 导致的 `UnboundLocalError`
+- `main()` 现在返回退出码，`__main__` 使用 `sys.exit()`
+
+### 变更（破坏性）
+- `data_root` 默认值由 `os.getcwd()` 改为用户数据目录。
+  若依赖旧的 CWD 行为，请在 `config.json` 显式指定 `data_root`
+- `main()` 返回值语义变化（0=成功 / 1=失败），cron 可直接用退出码判断
+
+### 向后兼容
+- 所有原有命令行参数与 `config.json` 字段保持不变，旧配置文件可直接继续使用
+
+---
+
+## [0.4.2] - 2026-08-28
+
+### 修复
+- `parse_bilibili_url()` 不识别裸 BV 号（如 `BV1oX876REZK`），`--subtitle-only/--download-only BV号` 直接报"无法识别的输入格式"。已增加裸 BV 号正则识别（`^BV[A-Za-z0-9]{10}$`），与 SKILL.md 声明的"视频URL/BV号"输入格式一致
+
+---
+
+## [0.4.1] - 2026-08-28
+
+### 新增
+- **yt-dlp 自动 fallback**：`_download_file` 重试耗尽或停滞检测（180s 进度 < 50%）时，自动调用 yt-dlp（带 cookies + 断点续传）下载，绕过 B 站 412 限流/CDN 断连
+- 新增 `_download_with_ytdlp()` 方法：按 mode（video/audio/full）选流，产物扩展名修正，yt-dlp 路径自动探测（PATH + 常见安装位置）
+
+### 代码改动（bilibili_knowledge_base.py）
+- `_download_file()`：签名增加 `fallback_url`、`fallback_mode` 参数；新增停滞检测逻辑
+- `download_video()` / `download_audio_stream()`：三处 `_download_file` 调用点接入 fallback_url（`https://www.bilibili.com/video/{bvid}`）
+
+### 测试
+- audio fallback / full fallback / `_download_file` 坏 URL 自动切换 3 项集成测试通过
+- E2E：`process_single_video` download_only 全链路通过（下载→合并→DASH 音频→标记状态）
+
+---
+
+## [0.4.0] - 2026-08-27
+
+### 新增
+- **队列 per-job 输出目录**：新增 `--output-root` 参数，入队时可指定该任务的输出根目录
+- **队列 per-job 处理模式**：`processing_jobs` 表新增 `process_mode` 字段，入队时根据 `--download-only` / `--subtitle-only` 自动记录
+
+### 数据库迁移
+- `videos` 表新增 `processing_type TEXT DEFAULT 'none'`、`subtitle_source TEXT DEFAULT 'none'`（已通过 ALTER TABLE 补建）
+- `processing_jobs` 表新增 `process_mode TEXT DEFAULT 'full'`、`output_root TEXT DEFAULT NULL`
+
+### 代码改动（bilibili_knowledge_base.py）
+- `init_database()`：建表语句增加 4 列
+- `enqueue_video()`：签名增加 `process_mode`、`output_root` 参数
+- `get_next_job()`：SELECT 和返回值增加 `process_mode`、`output_root`
+- `process_queue()`：取到 job 后动态覆盖 `self.config` 所有子目录路径，finally 块恢复原始 config
+- `main()`：增加 `--output-root` 参数；`--enqueue` 时自动根据 `--download-only` / `--subtitle-only` 推算 `process_mode`
+
+---
+
+## [0.3.0] - 2026-08-27
+
+### 新增
+
+- **`processing_type` 字段**（`videos` 表）：记录视频处理类型，支持 `none` / `download_only` / `subtitle_only` / `full`，实现二次处理支持
+- **`subtitle_source` 字段**（`videos` 表）：记录字幕来源，支持 `none` / `cp` / `whisper` / `manual`
+- **`--subtitle-only` 已有字幕时自动跳过**：重复调用不再重复处理，直接返回 `source=existing`
+- **`--download-only` 已有视频时自动跳过**：幂等设计，重复调用安全
+- **全流程 `process_single_video` 支持 existence check**：视频/音频/字幕/总结文件已存在时对应步骤自动跳过
+- **Agent 层 CP 失败处理说明**：SKILL.md 新增 `error_type` 决策表，指导 agent 判断是否询问用户转 Whisper
+
+### 改动
+
+- **`--subtitle-only` 成功时写数据库**：`processing_type='subtitle_only'`, `subtitle_source='cp'`
+- **`--download-only` 成功后写数据库**：`processing_type='download_only'`
+- **`process_single_video` 重构**：新增 8 个辅助方法（`_get_processing_type` / `_set_processing_type` / `_set_subtitle_source` / `_video_exists` / `_audio_exists` / `_transcript_exists` / `_summary_exists` / `_get_audio_path` / `_update_paths`），支持幂等二次处理
+
+### 数据库迁移
+
+- `videos` 表新增 `processing_type TEXT DEFAULT 'none'`
+- `videos` 表新增 `subtitle_source TEXT DEFAULT 'none'`
+- 迁移脚本：`~/.qclaw/files/scripts/skill_db_migrate.py`
+
+---
+
+## [0.2.0] - 2026-06-14
+
+### 新增
+
+- 完整视频下载 → 音频提取 → Whisper 转写 → LLM 总结全流程
+- `config.json` 配置文件支持（`data_root` / `cookies_file` / `whisper_model` 等）
+- `BilibiliKnowledgeBase` 类封装，CLI + Python API 双接口
+- 数据库 `videos` / `creators` / `knowledge_entries` / `processing_jobs` 四表结构
+- `BilibiliKnowledgeBase` 支持多 agent 共享配置（通过 `--config` 指定配置文件）
+- B站 WBI 签名认证支持
+- 412 限流指数退避重试
+- Whisper 音频提取超时保护
+
+### 已知问题
+
+- `processing_jobs` 表列名 `job_id` 与代码中 `id` 不一致（实际列名是 `id`）

@@ -1,0 +1,26 @@
+# ============================================================
+# bilibili-knowledge-base - dependency manifest
+# NOTE: keep this file ASCII-only (pip decodes with OS locale,
+#       non-ASCII comments crash pip on zh-CN Windows).
+#
+# Dependencies are split by size so a new machine installs only what it needs:
+#
+#   minimal (recommended first):
+#     pip install -r requirements-core.txt
+#
+#   full (only if you need Whisper transcription, ~800 MB more):
+#     pip install -r requirements-core.txt -r requirements-ml.txt
+#
+# Or let the bootstrap entry point do it:
+#     python scripts/run.py --doctor
+#     python scripts/run.py --install-ml
+# ============================================================
+
+-r requirements-core.txt
+
+# ------------------------------------------------------------
+# Comment out the line below on machines without a GPU, or when
+# transcription is not needed yet. Install it later with:
+#     pip install -r requirements-ml.txt
+# ------------------------------------------------------------
+-r requirements-ml.txt

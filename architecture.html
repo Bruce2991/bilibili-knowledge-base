@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>bilibili-knowledge-base · 架构与业务流程</title>
+<style>
+  :root{
+    --bg:#f7f8fa; --card:#ffffff; --ink:#1f2328; --muted:#5b6570;
+    --line:#e3e6ea; --accent:#2f6fed; --accent-soft:#eaf1ff;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    line-height:1.6;
+  }
+  .wrap{max-width:1080px;margin:0 auto;padding:40px 24px 80px}
+  header{margin-bottom:32px}
+  h1{font-size:26px;margin:0 0 8px;letter-spacing:-.3px}
+  .sub{color:var(--muted);font-size:14px}
+  .note{
+    margin-top:16px;padding:10px 14px;border-radius:8px;font-size:13px;
+    background:var(--accent-soft);color:#1b48a8;display:none;
+  }
+  .note.show{display:block}
+  section{
+    background:var(--card);border:1px solid var(--line);border-radius:12px;
+    padding:20px 22px 24px;margin-bottom:20px;
+  }
+  h2{font-size:17px;margin:0 0 4px}
+  h2 .num{color:var(--accent);font-weight:700;margin-right:8px}
+  .cap{color:var(--muted);font-size:13px;margin:0 0 16px}
+  .diagram{
+    overflow-x:auto;border:1px solid var(--line);border-radius:8px;
+    background:#fcfcfd;padding:16px 12px;
+  }
+  pre.mermaid{
+    margin:0;font-size:13px;white-space:pre;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  }
+  pre.mermaid[data-processed="true"]{font-family:inherit}
+  table{width:100%;border-collapse:collapse;font-size:13px;margin-top:12px}
+  th,td{border:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}
+  th{background:#f2f4f7;font-weight:600}
+  code{background:#f2f4f7;padding:1px 5px;border-radius:4px;font-size:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>bilibili-knowledge-base · 架构与业务流程</h1>
+    <div class="sub">基于 <code>scripts/bilibili_knowledge_base.py</code> v0.6.0 实际代码逻辑梳理 · 共 10 张图</div>
+    <div class="note" id="offlineNote">
+      当前无法加载在线渲染引擎，已回退为 Mermaid 源码显示（复制即可粘贴到任意 Mermaid 渲染器查看）。
+    </div>
+  </header>
+
+  <section>
+    <h2><span class="num">01</span>业务能力地图</h2>
+    <p class="cap">六层能力：获取 → 媒体 → 文字化 → 知识加工 → 调度 → 对外契约</p>
+    <div class="diagram"><pre class="mermaid">
+flowchart TB
+    subgraph L1["① 内容获取层 · 决定'处理什么'"]
+        A1["单视频 / 多视频&lt;br/&gt;BV号、视频链接"]
+        A2["UP主批量爬取&lt;br/&gt;UID、space 主页"]
+        A3["UP主订阅 + 增量检查&lt;br/&gt;incremental / latest / recent"]
+    end
+    subgraph L2["② 媒体处理层 · 决定'下什么'"]
+        B1["DASH 视频流下载&lt;br/&gt;优先 1080p"]
+        B2["音频流直下&lt;br/&gt;省带宽与磁盘"]
+        B3["FFmpeg 合并音视频&lt;br/&gt;提取 MP3 音轨"]
+        B4["yt-dlp 兜底下载&lt;br/&gt;带 cookies 断点续传"]
+    end
+    subgraph L3["③ 文字化层 · 决定'怎么拿到文字'"]
+        C1["CP 字幕通道&lt;br/&gt;快 · 准 · 零算力"]
+        C2["Whisper 转写通道&lt;br/&gt;慢 · 重 · 通用兜底"]
+    end
+    subgraph L4["④ 知识加工层 · 决定'产出什么'"]
+        D1["LLM 纠错&lt;br/&gt;修 ASR 识别错误"]
+        D2["LLM 结构化总结&lt;br/&gt;核心观点/知识点/受众"]
+        D3["知识库归档&lt;br/&gt;JSON 条目 + DB 索引"]
+    end
+    subgraph L5["⑤ 调度运维层 · 决定'何时跑、怎么跑'"]
+        E1["处理队列&lt;br/&gt;one-shot / drain"]
+        E2["失败退避重试&lt;br/&gt;3次 30s/60s/300s"]
+        E3["环境自检 doctor"]
+        E4["YAML 配置 + 环境变量"]
+    end
+    subgraph L6["⑥ 对外契约层 · 决定'谁能接'"]
+        F1["JSON 输出 + 退出码 0/1"]
+        F2["日志双写 终端 + 文件"]
+        F3["密钥脱敏"]
+    end
+    L1 --&gt; L2 --&gt; L3 --&gt; L4 --&gt; L5
+    L5 -.-> L6
+    L2 -.->|"下载失败"| B4
+    L3 -.->|"CP 拿不到字幕"| C2
+    </pre></div>
+  </section>
+
+  <section>
+    <h2><span class="num">02</span>总体业务流程（主链路）</h2>
+    <p class="cap">输入解析 → 元信息入库 → 模式分流 → 文字化 → LLM 加工 → 知识库沉淀</p>
+    <div class="diagram"><pre class="mermaid">
+flowchart TD
+    IN["用户输入&lt;br/&gt;BV号 / 视频链接 / UP主主页"] --&gt; PARSE{"parse_bilibili_url"}
+    PARSE --&gt;|"无法识别"| ERR["报错 · 退出码 1"]
+    PARSE --&gt;|"video"| VINFO["get_video_info&lt;br/&gt;标题/时长/UP主/发布时间"]
+    PARSE --&gt;|"creator"| SUB["add_creator_subscription&lt;br/&gt;写入 creators 表"]
+    SUB --&gt; CLIST["get_creator_videos&lt;br/&gt;主:WBI 签名 / 备:直连 arc/search"]
+    VINFO --&gt; VDB[("videos 表&lt;br/&gt;INSERT OR IGNORE")]
+    CLIST --&gt; VDB
+    VDB --&gt; MODE{"处理模式分流"}
+    MODE --&gt;|"download_only"| DL["下载视频/音频流"]
+    MODE --&gt;|"subtitle_only"| CP["CP 字幕通道"]
+    MODE --&gt;|"full 默认"| DL
+    DL --&gt; MERGE["FFmpeg 合并 / 提取音轨"]
+    MERGE --&gt; WHISPER["Whisper 转写&lt;br/&gt;language=zh"]
+    WHISPER --&gt; RAW[("transcripts/xx_raw.md")]
+    CP --&gt;|"成功"| ARCH["archive_subtitle 归档"]
+    CP --&gt;|"失败 · 非 subtitle_empty"| ASK{"Agent 层询问用户&lt;br/&gt;是否改用 Whisper?"}
+    ASK --&gt;|"是"| MERGE
+    ASK --&gt;|"否"| STOP["跳过该视频"]
+    RAW --&gt; FIX["LLM 纠错&lt;br/&gt;修 ASR 错误 · 加标点分段"]
+    FIX --&gt; ORG["LLM 结构化整理&lt;br/&gt;核心观点/知识点/受众/推荐指数"]
+    ORG --&gt; SUM[("summaries/xx.md")]
+    ARCH --&gt; SUM
+    SUM --&gt; KB["save_to_knowledge_base"]
+    KB --&gt; KBJSON[("knowledge_base/xx.json")]
+    KB --&gt; KBDB[("knowledge_entries 表")]
+    KBJSON --&gt; DONE["更新 processing_type = full&lt;br/&gt;videos.status = completed"]
+    KBDB --&gt; DONE
+    DONE --&gt; OUT{"--output-summary?"}
+    OUT --&gt;|"是"| IM["打印总结正文&lt;br/&gt;可直接发 IM"]
+    OUT --&gt;|"否"| JSONOUT["输出 JSON + 退出码 0"]
+    </pre></div>
+  </section>
+
+  <section>
+    <h2><span class="num">03</span>命令路由（main 的分发顺序）</h2>
+    <p class="cap">分支有优先级，靠前命中即 return；理解顺序才能预测行为</p>
+    <div class="diagram"><pre class="mermaid">
+flowchart TD
+    S["scripts/run.py 入口&lt;br/&gt;自举建 venv + 装依赖"] --&gt; M["main() 解析参数"]
+    M --&gt; P0["--print-template&lt;br/&gt;输出配置模板原文"]
+    M --&gt; P1["--init-config&lt;br/&gt;生成 config.yaml"]
+    M --&gt; CFG["load_config&lt;br/&gt;命令行 &gt; BILIKB_* 环境变量 &gt; config.yaml &gt; 默认值"]
+    CFG --&gt; P2["--config-get / --config-set&lt;br/&gt;AI 对话式读写配置"]
+    CFG --&gt; P3["--doctor&lt;br/&gt;环境自检 · 不建库不建目录"]
+    CFG --&gt; P4["--dry-run&lt;br/&gt;只预览不落盘"]
+    CFG --&gt; P5["--queue-status&lt;br/&gt;看队列计数"]
+    CFG --&gt; P6["--enqueue BV号&lt;br/&gt;入队 · 可带 process_mode/output_root"]
+    CFG --&gt; P7["--process-queue&lt;br/&gt;drain 模式清空队列"]
+    CFG --&gt; P8["--queue-one-shot&lt;br/&gt;每次只处理 1 个 · cron 友好"]
+    CFG --&gt; P9["--check-updates&lt;br/&gt;只发现新视频并入队"]
+    CFG --&gt; P10["--subscribe&lt;br/&gt;订阅 UP 主"]
+    CFG --&gt; P11{"逐个处理 args.input"}
+    P11 --&gt;|"--download-only"| D1["download_video&lt;br/&gt;标记 download_only"]
+    P11 --&gt;|"--subtitle-only"| D2["call_content_processor&lt;br/&gt;标记 subtitle_only · source=cp"]
+    P11 --&gt;|"默认"| D3["process_input&lt;br/&gt;走完整流程"]
+    D1 --&gt; R["汇总 results"]
+    D2 --&gt; R
+    D3 --&gt; R
+    R --&gt; FIN["finish()&lt;br/&gt;恢复 stdout · 输出 JSON · 返回退出码"]
+    </pre></div>
+  </section>
+
+  <section>
+    <h2><span class="num">04</span>单视频处理全流程（含幂等判断）</h2>
+    <p class="cap">process_single_video 的真实逻辑：每一步都先查产物是否已存在</p>
+    <div class="diagram"><pre class="mermaid">
+flowchart TD
+    START["process_single_video bvid"] --&gt; T0{"读 processing_type"}
+    T0 --&gt;|"full"| SKIP["全部跳过 · 直接返回 True"]
+    T0 --&gt;|"none/download_only/subtitle_only"| MK["确保各子目录存在"]
+    MK --&gt; PM{"process_mode ?"}
+    PM --&gt;|"download_only"| DLA["下载视频流 或 音频流"]
+    DLA --&gt; DLB["提取音轨&lt;br/&gt;优先复用 DASH 的 audio_temp"]
+    DLB --&gt; DLC["标记 download_only"]
+    DLC --&gt; DLD{"keep_video?"}
+    DLD --&gt;|"否"| DLE["删除原视频省空间"]
+    DLD --&gt;|"是"| DLF["保留"]
+    DLE --&gt; DONE1["返回 True"]
+    DLF --&gt; DONE1
+    PM --&gt;|"subtitle_only"| SA{"音频已存在?"}
+    SA --&gt;|"是"| SB["复用"]
+    SA --&gt;|"否"| SC{"视频已存在?"}
+    SC --&gt;|"是"| SD["从视频提取音轨"]
+    SC --&gt;|"否"| SE["无法执行 · 返回 False"]
+    SB --&gt; SF["Whisper 转写"]
+    SD --&gt; SF
+    PM --&gt;|"full / None"| FA{"stream_type?"}
+    FA --&gt;|"audio"| FB["download_audio_stream"]
+    FA --&gt;|"video"| FC{"视频已存在?"}
+    FC --&gt;|"是"| FD["跳过下载"]
+    FC --&gt;|"否"| FE["download_video"]
+    FE --&gt; FG{"音频已存在?"}
+    FD --&gt; FG
+    FG --&gt;|"是"| FH["跳过提取"]
+    FG --&gt;|"否"| FI["FFmpeg 提取音轨"]
+    FB --&gt; FJ
+    FH --&gt; FJ["Whisper 转写&lt;br/&gt;若字幕已存在则跳过"]
+    FI --&gt; FJ
+    SF --&gt; TS["更新 processing_type"]
+    FJ --&gt; TS
+    TS --&gt; LLM1{"总结已存在?"}
+    LLM1 --&gt;|"是"| LLM2["跳过 · 读库取路径"]
+    LLM1 --&gt;|"否"| LLM3["LLM 纠错 → 结构化整理"]
+    LLM2 --&gt; KBS
+    LLM3 --&gt; KBS["save_to_knowledge_base"]
+    KBS --&gt; CLEAN{"stream_type=video&lt;br/&gt;且 keep_video=false?"}
+    CLEAN --&gt;|"是"| C1["删除原视频 · 清空 download_path"]
+    CLEAN --&gt;|"否"| C2["保留"]
+    C1 --&gt; FTYPE{"最终 processing_type"}
+    C2 --&gt; FTYPE
+    FTYPE --&gt;|"有总结"| F1["full"]
+    FTYPE --&gt;|"有字幕"| F2["subtitle_only"]
+    FTYPE --&gt;|"有视频/音频"| F3["download_only"]
+    FTYPE --&gt;|"都没有"| F4["none"]
+    F1 --&gt; OK["videos.status = completed"]
+    F2 --&gt; OK
+    F3 --&gt; OK
+    F4 --&gt; OK
+    SE --&gt; FAIL["videos.status = failed"]
+    </pre></div>
+  </section>
+
+  <section>
+    <h2><span class="num">05</span>处理类型状态机</h2>
+    <p class="cap">四态：none → download_only → subtitle_only → full，终态 full 全部跳过</p>
+    <div class="diagram"><pre class="mermaid">
+stateDiagram-v2
+    [*] --&gt; none : 新视频入库
+    none --&gt; download_only : download_only 模式 下载并提取音轨
+    none --&gt; subtitle_only : subtitle_only 模式 CP 拿到字幕
+    none --&gt; full : 全流程一次跑通
+    download_only --&gt; subtitle_only : 补做字幕/转写
+    subtitle_only --&gt; full : 补做 LLM 总结
+    download_only --&gt; full : 下载+转写+总结补齐
+    subtitle_only --&gt; download_only : 反向补下载视频 保留已有字幕
+    full --&gt; [*] : 终态 · 所有步骤跳过
+    note right of download_only
+        可囤料：批量只下载
+        之后再决定哪些值得转写
+    end note
+    note right of full
+        终态。已处理步骤自动跳过
+        重复运行安全
+    end note
+    </pre></div>
+    <table>
+      <tr><th>最终状态</th><th>反推条件（按优先级）</th></tr>
+      <tr><td><code>full</code></td><td>存在 summary 文件</td></tr>
+      <tr><td><code>subtitle_only</code></td><td>存在 transcript 文件</td></tr>
+      <tr><td><code>download_only</code></td><td>存在 video 或 audio 文件</td></tr>
+      <tr><td><code>none</code></td><td>以上都没有</td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2><span class="num">06</span>检查与处理分离（核心架构决策）</h2>
+    <p class="cap">检查毫秒级纯查询可高频跑；处理分钟级重活需限流可中断，用 processing_jobs 表解耦</p>
+    <div class="diagram"><pre class="mermaid">
+sequenceDiagram
+    autonumber
+    participant Cron as 定时任务 / 用户
+    participant Check as check_creator_updates
+    participant API as B站 WBI 接口
+    participant DB as SQLite
+    participant Queue as process_queue
+    participant Pipe as 处理管线
+    Cron-&gt;&gt;Check: --check-updates（毫秒级 · 纯查询）
+    loop 每个订阅博主
+        Check-&gt;&gt;DB: 读 last_crawled_at / update_frequency
+        alt 未到检查时间
+            Check--&gt;&gt;Check: 跳过该博主
+        else 到点了
+            Check-&gt;&gt;API: get_creator_videos（412 指数退避）
+            API--&gt;&gt;Check: 最新视频列表
+            Check-&gt;&gt;DB: 过滤：已在 processing_jobs 的跳过
+            Check-&gt;&gt;DB: 按模式过滤 incremental / latest / recent
+            Check-&gt;&gt;DB: enqueue_video（status=pending）
+            Check-&gt;&gt;DB: 更新 last_crawled_at / latest_publish_time
+        end
+        Check--&gt;&gt;Check: sleep check_creator_interval（2s 防限流）
+    end
+    Check--&gt;&gt;Cron: 返回新视频数量（不处理）
+    Note over Cron,Pipe: ===== 以上毫秒级，以下分钟级 =====
+    Cron-&gt;&gt;Queue: --queue-one-shot / --process-queue
+    Queue-&gt;&gt;DB: get_next_job（priority DESC, created_at ASC）
+    Queue-&gt;&gt;DB: status = running
+    Queue-&gt;&gt;Pipe: process_single_video（带超时保护）
+    alt 成功
+        Pipe--&gt;&gt;Queue: True
+        Queue-&gt;&gt;DB: status = completed · 记录 actual_seconds
+    else 失败 且 retry_count &lt;= 3
+        Pipe--&gt;&gt;Queue: False
+        Queue-&gt;&gt;DB: status 回退 pending · retry_count+1
+        Queue--&gt;&gt;Queue: sleep 30s / 60s / 300s
+    else 失败 且 retry_count &gt; 3
+        Queue-&gt;&gt;DB: status = permanent_failed
+    end
+    </pre></div>
+  </section>
+
+  <section>
+    <h2><span class="num">07</span>队列任务状态机</h2>
+    <p class="cap">最多重试 3 次，退避 30s → 60s → 300s，之后 permanent_failed</p>
+    <div class="diagram"><pre class="mermaid">
+stateDiagram-v2
+    [*] --&gt; pending : enqueue_video（同 bvid 已 pending/running 则跳过）
+    pending --&gt; running : get_next_job priority DESC + created_at ASC
+    running --&gt; completed : 处理成功 记录 actual_seconds
+    running --&gt; pending : 失败 retry 1 sleep 30s
+    pending --&gt; running : 重试
+    running --&gt; pending : 失败 retry 2 sleep 60s
+    running --&gt; pending : 失败 retry 3 sleep 300s
+    running --&gt; permanent_failed : 第 4 次仍失败
+    completed --&gt; [*]
+    permanent_failed --&gt; [*]
+    note right of running
+        超时 = estimated_seconds × 1.5
+        钳制在 300s ~ 1800s
+    end note
+    note right of permanent_failed
+        终态，不会自动重跑
+        需人工 --enqueue 重新入队
+    end note
+    </pre></div>
+    <table>
+      <tr><th>耗时预估公式</th><td><code>下载 120s + 提取音轨 20s + Whisper(时长 × 1.2) + LLM纠错 150s + LLM整理 180s + 开销 30s</code></td></tr>
+      <tr><th>超时计算</th><td><code>预估 × 1.5</code>，钳制在 <code>[300s, 1800s]</code></td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2><span class="num">08</span>下载容错链路</h2>
+    <p class="cap">三层防御：412 接口退避 / requests 重试 + 停滞检测 / yt-dlp 兜底</p>
+    <div class="diagram"><pre class="mermaid">
+flowchart TD
+    A["_download_file 取流地址"] --&gt; B["HTTP GET · stream"]
+    B --&gt; C{"状态码 200?"}
+    C --&gt;|"否"| D["sleep 2×attempt 后重试"]
+    D --&gt; B
+    C --&gt;|"是"| E["边下边写 · 8192 字节分片"]
+    E --&gt; F{"停滞检测&lt;br/&gt;180s 且进度 &lt; 50%"}
+    F --&gt;|"停滞 · 疑似限流"| G["抛 TimeoutError"]
+    F --&gt;|"正常"| H["下载完成"]
+    E --&gt; I{"异常?"}
+    I --&gt;|"是"| J{"attempt &lt; 3?"}
+    J --&gt;|"是"| K["删半成品 · sleep 2×attempt"]
+    K --&gt; B
+    J --&gt;|"否 · 重试耗尽"| L{"有 fallback_url?"}
+    G --&gt; L
+    L --&gt;|"否"| M["返回 False"]
+    L --&gt;|"是"| N["_download_with_ytdlp 兜底"]
+    N --&gt; O{"找到 yt-dlp?"}
+    O --&gt;|"否"| P["打印安装指引&lt;br/&gt;pip install -U yt-dlp"]
+    O --&gt;|"是"| Q["组命令 -f 格式串"]
+    Q --&gt; R["附加 --cookies&lt;br/&gt;附加 Referer 头"]
+    R --&gt; S["subprocess 执行 · timeout 600s"]
+    S --&gt; T{"产物存在?"}
+    T --&gt;|"是"| U["成功"]
+    T --&gt;|"否"| V["按 mp4/m4a/webm/mkv/mp3&lt;br/&gt;逐个探测并改名"]
+    V --&gt; W{"找到?"}
+    W --&gt;|"是"| U
+    W --&gt;|"否"| M
+    H --&gt; U
+    </pre></div>
+    <table>
+      <tr><th>接口层 412 退避</th><td>3s → 6s → 12s，3 次后放弃（博主本轮跳过，不中断整体）</td></tr>
+      <tr><th>停滞检测</th><td>超过 180s 且进度 &lt; 50% → 判定限流，直接转 yt-dlp</td></tr>
+      <tr><th>yt-dlp 兜底</th><td>带 cookies + Referer，timeout 600s，自动探测改名后的产物</td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2><span class="num">09</span>字幕双通道决策</h2>
+    <p class="cap">CP 官方字幕优先（秒级零算力），Whisper 音频识别兜底（慢但通用）</p>
+    <div class="diagram"><pre class="mermaid">
+flowchart TD
+    A["需要文字稿"] --&gt; B{"_transcript_exists?&lt;br/&gt;已有字幕"}
+    B --&gt;|"是"| C["直接跳过 · 零成本"]
+    B --&gt;|"否"| D{"用户指定通道?"}
+    D --&gt;|"--subtitle-only"| E["CP 字幕通道"]
+    D --&gt;|"默认全流程"| F["Whisper 通道"]
+    D --&gt;|"CP 失败后同意降级"| F
+    E --&gt; G{"CP 目录探测&lt;br/&gt;config → BILIKB_CP_DIR → 同级 skill"}
+    G --&gt;|"未找到 cp_not_found"| H["error_type=cp_not_found"]
+    G --&gt;|"找到"| I{"CP 形态?"}
+    I --&gt;|"新版 v1.0.0+ 纯 Python"| J["run.cmd/run.sh process bvid --json"]
+    I --&gt;|"旧版 Node"| K["node scripts/process.js bvid"]
+    J --&gt; L["对齐环境变量&lt;br/&gt;OUTPUT_DIR → 本 skill transcript_dir&lt;br/&gt;COOKIE_FILE → 本 skill cookies"]
+    K --&gt; M["关键字判断 · 兼容保留"]
+    L --&gt; N{"JSON 契约 ok + result.success"}
+    N --&gt;|"成功"| O["archive_subtitle 归档&lt;br/&gt;按本 skill 命名规则"]
+    O --&gt; P["_set_subtitle_source cp&lt;br/&gt;processing_type = subtitle_only"]
+    N --&gt;|"失败"| Q{"error_type"}
+    M --&gt; Q
+    Q --&gt;|"subtitle_empty"| R["真的没字幕 · 跳过不打扰用户"]
+    Q --&gt;|"cookie_expired"| S["询问用户是否转 Whisper"]
+    Q --&gt;|"timeout"| S
+    Q --&gt;|"cp_not_found"| S
+    Q --&gt;|"其他"| S
+    S --&gt;|"用户同意"| F
+    S --&gt;|"用户拒绝"| T["跳过"]
+    F --&gt; U["Whisper transcribe language=zh&lt;br/&gt;fp16 自动按 CUDA 可用性决定"]
+    U --&gt; V["_set_subtitle_source whisper"]
+    </pre></div>
+  </section>
+
+  <section>
+    <h2><span class="num">10</span>数据模型</h2>
+    <p class="cap">四张表：creators / videos / knowledge_entries / processing_jobs</p>
+    <div class="diagram"><pre class="mermaid">
+erDiagram
+    creators ||--o{ videos : "发布"
+    videos ||--o| knowledge_entries : "生成摘要"
+    videos ||--o{ processing_jobs : "排队处理"
+    creators {
+        TEXT uid PK
+        TEXT name
+        TEXT homepage_url
+        TEXT last_crawled_at
+        INT update_frequency
+        TEXT latest_publish_time
+    }
+    videos {
+        TEXT bvid PK
+        TEXT uid FK
+        TEXT title
+        INT duration
+        TEXT status
+        TEXT processing_type "none/download_only/subtitle_only/full"
+        TEXT subtitle_source "none/cp/whisper/manual"
+        TEXT download_path
+        TEXT audio_path
+        TEXT transcript_path
+        TEXT summary_path
+    }
+    knowledge_entries {
+        INT id PK
+        TEXT bvid FK
+        TEXT content_type
+        TEXT content "JSON 全文"
+    }
+    processing_jobs {
+        INT id PK
+        TEXT bvid FK
+        TEXT status "pending/running/completed/permanent_failed"
+        INT priority
+        INT estimated_seconds
+        INT actual_seconds
+        INT retry_count
+        TEXT process_mode "download_only/subtitle_only/full"
+        TEXT output_root "per-job 覆盖全局 data_root"
+    }
+    </pre></div>
+  </section>
+</div>
+
+<script type="module">
+  try {
+    const mermaid = (await import('https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs')).default;
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: 'loose',
+      theme: 'default',
+      themeVariables: { fontSize: '13px' },
+      flowchart: { htmlLabels: true, useMaxWidth: false, curve: 'basis' },
+      sequence: { useMaxWidth: false },
+    });
+    await mermaid.run({ querySelector: 'pre.mermaid' });
+  } catch (err) {
+    document.getElementById('offlineNote').classList.add('show');
+    console.warn('mermaid load failed:', err);
+  }
+</script>
+</body>
+</html>

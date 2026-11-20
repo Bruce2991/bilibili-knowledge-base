@@ -1,0 +1,26 @@
+# ============================================================
+# bilibili-knowledge-base - speech-to-text dependencies (large)
+# Install: pip install -r requirements-ml.txt
+#
+# NOTE: keep this file ASCII-only (pip decodes with OS locale,
+#       non-ASCII comments crash pip on zh-CN Windows).
+#
+# Only needed for Whisper transcription. Skip it if the videos have
+# official subtitles (--subtitle-only) or you only download (--download-only).
+# This is the ~800 MB you can save when moving to a new machine.
+# ============================================================
+
+# Speech-to-text (requires torch)
+openai-whisper>=20231117
+
+# torch: default wheel ships CUDA (~800 MB).
+# No NVIDIA GPU? Install the CPU build instead (~200 MB):
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+torch>=2.0.0
+torchaudio>=2.0.0
+
+# ============================================================
+# Without these packages the script still runs every non-transcription
+# command; it only asks you to install them when Whisper is actually needed.
+# Check what is missing any time with: --doctor
+# ============================================================

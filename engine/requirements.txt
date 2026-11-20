@@ -1,0 +1,34 @@
+# ============================================================
+# bilibili-content-processor runtime dependencies
+# NOTE: keep this file ASCII-only. pip decodes requirement files
+#       using the OS locale (GBK on zh-CN Windows) unless a BOM or
+#       coding cookie is present, so non-ASCII comments can crash pip.
+# Install: pip install -r requirements.txt
+# First call of scripts/run.* auto-installs these into ./venv
+# ============================================================
+
+# HTTP client (async, connection pool, timeout)
+httpx>=0.27
+
+# config schema validation
+pydantic>=2.0
+
+# retry with exponential backoff
+tenacity>=8.0
+
+# structured logging (console / json)
+loguru>=0.7
+
+# YAML config parsing (import name: yaml)
+pyyaml>=6.0
+
+# terminal formatting (used by click)
+rich>=13.0
+
+# CLI framework
+click>=8.1
+
+# ============================================================
+# dev / test (optional):
+#   pip install -r requirements.txt pytest pytest-asyncio ruff
+# ============================================================

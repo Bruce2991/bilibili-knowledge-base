@@ -1,0 +1,44 @@
+# ============================================================
+# bilibili-knowledge-base
+# ============================================================
+
+# 本地配置：含 API Key 与本机绝对路径，禁止提交/分发
+# 分发时只带 config.example.yaml
+config.json
+config.yaml
+config.yml
+config.local.json
+*.local.json
+
+# 虚拟环境：venv 与创建它的 Python 绝对路径绑定，不可跨机复制
+# 由 scripts/run.py 在新机器上自动重建
+venv/
+.venv/
+env/
+
+# 记录本机解释器路径，由 run.py 运行时生成，不随包分发
+python-env.txt
+
+# 数据与运行产物
+*.db
+*.db-journal
+downloads/
+audio/
+transcripts/
+summaries/
+knowledge_base/
+logs/
+
+# Cookies（含 SESSDATA 登录凭证，等同密码）
+*cookies*.txt
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.pyc
+.pytest_cache/
+
+# 备份与临时文件
+*.bak
+*.bak-*
+*.tmp

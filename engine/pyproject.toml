@@ -1,0 +1,67 @@
+[project]
+name = "bilibili-content-processor"
+version = "1.2.1"
+description = "B站视频字幕处理工具：单视频 + 批量下载，支持三层校验、指数退避、多格式输出、SDK 调用"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "tirpitz" }]
+keywords = ["bilibili", "subtitle", "downloader", "ai-subtitle"]
+
+dependencies = [
+    "httpx>=0.27",       # HTTP 客户端（async + 自动重试）
+    "pydantic>=2.0",     # 配置 schema 校验
+    "tenacity>=8.0",     # 重试装饰器
+    "loguru>=0.7",       # 结构化日志
+    "pyyaml>=6.0",       # YAML 配置
+    "rich>=13.0",        # 终端美化
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-asyncio>=0.21",
+    "ruff>=0.1",
+]
+
+[project.scripts]
+bilibili-processor = "bilibili_processor.cli:main"
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = ["venv", ".venv"]
+
+[tool.ruff.lint]
+# 顶层规则集：错误/警告 + import 排序 + pyupgrade + bugbear + 简化建议
+select = ["E", "W", "F", "I", "UP", "B", "C4", "PIE", "SIM", "RUF"]
+ignore = [
+    "RUF001",   # 全角标点：本项目注释/文档为中文，全角标点是正确写法
+    "RUF002",
+    "RUF003",
+    "RUF022",   # __all__ 按功能分组更易读，不做强制字母排序
+    "PYI034",   # __aenter__ 返回 Self 需要 py3.11（本项目 supports 3.10+）
+    "BLE001",   # CLI 顶层 / 批处理 worker 需要兜底捕获 Exception 保证不中断
+    "DTZ005",   # 导出时间戳/记录时间使用本地时间（对人类可读，写入 SQLite 同样为本地时间）
+    "DTZ006",   # pubdate 显示同样使用本地时间
+]
+
+[tool.ruff.lint.per-file-ignores]
+# 免安装入口/测试需要在 import 前注入 sys.path
+"scripts/*" = ["E402"]
+"tests/*" = ["E402", "BLE001"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.setuptools.package-data]
+bilibili_processor = ["py.typed"]
