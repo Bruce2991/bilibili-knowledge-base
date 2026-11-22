@@ -21,6 +21,11 @@ _SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _SKILL_ROOT not in sys.path:
     sys.path.insert(0, _SKILL_ROOT)
 
+from core.paths import (  # noqa: E402 —— 依赖上面的 sys.path 设置
+    DEFAULT_TEMPLATES,
+    artifact_path,
+    part_path,
+)
 from core.store import ArtifactProbe  # noqa: E402 —— 依赖上面的 sys.path 设置
 
 # NOTE(迁移兼容性): whisper / torch / requests / bilibili_api 均改为"按需延迟导入"。
@@ -347,21 +352,105 @@ def load_config_file(path: str) -> dict:
 
 
 # 默认文件命名模板
+#
+# 产物命名规则的真源在 core/paths.py（DEFAULT_TEMPLATES），这里只是转出，
+# 再补两个只在本脚本内部使用的临时文件名。原来两边各写一份，改一处必漏一处。
+# 0.7.0 起所有产物都带标题：`{标题前20字}_{BV}`，光看文件名就能认出是哪个视频。
 DEFAULT_FILE_NAMING = {
-    "video": "{safe_title}_{bvid}.mp4",
-    "audio_extracted": "{bvid}.mp3",
-    "audio_stream": "{safe_title}_{bvid}.{ext}",
-    "transcript_raw": "{bvid}_raw.md",
-    "summary": "{safe_title}_{bvid}.md",
+    **DEFAULT_TEMPLATES,
     "temp_video": "{bvid}_video_temp.mp4",
     "temp_audio": "{bvid}_audio_temp.mp4",
 }
 
 def resolve_filename(template: str, bvid: str, safe_title: str = "", ext: str = "", **extra) -> str:
-    """根据模板和变量解析最终文件名（实现已收敛到 core.store.render_filename）"""
-    from core.store import render_filename
+    """根据模板和变量解析最终文件名（实现已收敛到 core.paths.render_filename）
+
+    注意：`safe_title` 是模板变量名，不是 core.paths.safe_title() 的返回值。
+    调用方应先用 safe_title(标题) 清洗并截断，再把结果传进来。
+    """
+    from core.paths import render_filename
 
     return render_filename(template, bvid=bvid, safe_title=safe_title, ext=ext, **extra)
+
+
+def _norm_pages(raw) -> List[Dict]:
+    """把接口的 `pages[]` 归一成 [{page, cid, title, duration}]。
+
+    单 P 视频 B 站也会返回长度为 1 的 pages；这里原样保留条数，
+    上层按 `len(pages) > 1` 判断是否真的分P，不要用"有没有 pages"来判断。
+    """
+    out: List[Dict] = []
+    for idx, item in enumerate(raw or [], 1):
+        if not isinstance(item, dict):
+            continue
+        try:
+            page_no = int(item.get("page") or idx)
+        except (TypeError, ValueError):
+            page_no = idx
+        out.append({
+            "page": page_no,
+            "cid": str(item.get("cid") or ""),
+            "title": str(item.get("part") or "").strip(),
+            "duration": int(item.get("duration") or 0),
+        })
+    return out
+
+
+def _parse_pages(text: str) -> Optional[List[int]]:
+    """解析 `--pages`：支持 `1,3` 与 `2-4`，返回排好序的 P 序号列表。"""
+    if not text:
+        return None
+    wanted: set = set()
+    for chunk in str(text).replace("，", ",").split(","):
+        piece = chunk.strip()
+        if not piece:
+            continue
+        if "-" in piece:
+            left, _, right = piece.partition("-")
+            try:
+                start, end = int(left), int(right)
+            except ValueError:
+                raise ValueError(f"--pages 格式不对: {piece}；应形如 1,3 或 2-4") from None
+            if start < 1 or end < start:
+                raise ValueError(f"--pages 区间不合法: {piece}")
+            wanted.update(range(start, end + 1))
+        else:
+            try:
+                value = int(piece)
+            except ValueError:
+                raise ValueError(f"--pages 格式不对: {piece}；应形如 1,3 或 2-4") from None
+            if value < 1:
+                raise ValueError(f"--pages 不能小于 1: {piece}")
+            wanted.add(value)
+    return sorted(wanted)
+
+
+def _publish_date_of(video_info: Dict) -> str:
+    """发布时间 → YYYYMMDD，供 {publish_date} 命名变量使用。"""
+    raw_value = (video_info or {}).get("publish_time")
+    if not raw_value:
+        return ""
+    if isinstance(raw_value, datetime):
+        return raw_value.strftime("%Y%m%d")
+    return str(raw_value)[:10].replace("-", "")
+
+
+def _parse_datetime(raw_value) -> Optional[datetime]:
+    """把库里 / 接口里的时间值统一成 datetime；认不出返回 None。"""
+    if not raw_value:
+        return None
+    if isinstance(raw_value, datetime):
+        return raw_value
+    text = str(raw_value).strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y%m%d"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
 
 def _default_data_root() -> str:
     """无配置时的数据根目录。
@@ -415,6 +504,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "processing": {"timeout_multiplier": 1.5, "default_timeout": 900,
                    "min_timeout": 300, "max_timeout": 1800},
     "file_naming": {},
+    # 目录布局：
+    #   organize_by_creator —— 产物是否按博主名再分一层（downloads/博主/…）
+    "file_layout": {"organize_by_creator": True},
 }
 
 # 环境变量覆盖表: BILIKB_<NAME> -> (配置键, 类型)
@@ -497,7 +589,7 @@ def load_config(config_file: str = None, data_root: str = None, verbose: bool = 
     """
     config: Dict[str, Any] = dict(DEFAULT_CONFIG)
     # 嵌套配置做深拷贝,避免修改默认值污染后续调用
-    for nested_key in ("download", "processing", "file_naming"):
+    for nested_key in ("download", "processing", "file_naming", "file_layout"):
         config[nested_key] = dict(DEFAULT_CONFIG[nested_key])
 
     file_config: Dict[str, Any] = {}
@@ -521,7 +613,7 @@ def load_config(config_file: str = None, data_root: str = None, verbose: bool = 
 
     # 2) 合并配置文件(浅层标量 + 嵌套字典)
     for key, value in file_config.items():
-        if key in ("download", "processing", "file_naming"):
+        if key in ("download", "processing", "file_naming", "file_layout"):
             if isinstance(value, dict):
                 merged = dict(config[key])
                 merged.update(value)
@@ -1019,6 +1111,28 @@ class BilibiliKnowledgeBase:
         )
         ''')
 
+        # 分P明细表（0.7.0）：一个多P视频的每一 P 各一行。
+        # 为什么不改 videos 的主键：bvid 是视频级身份，改主键会连累所有既有查询；
+        # 这里用 (bvid, page) 做联合主键，单P视频根本不写这张表。
+        cursor.execute('''
+        CREATE TABLE IF NOT EXISTS video_parts (
+            bvid TEXT NOT NULL,
+            page INTEGER NOT NULL,
+            cid TEXT,
+            title TEXT,
+            download_path TEXT,
+            audio_path TEXT,
+            transcript_path TEXT,
+            summary_path TEXT,
+            subtitle_source TEXT DEFAULT 'none',
+            processing_type TEXT DEFAULT 'none',
+            status TEXT DEFAULT 'pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP,
+            PRIMARY KEY (bvid, page)
+        )
+        ''')
+
         conn.commit()
         conn.close()
         self._migrate_schema()
@@ -1056,6 +1170,31 @@ class BilibiliKnowledgeBase:
             conn.execute("UPDATE processing_jobs SET mode = 'subtitle' WHERE mode = 'subtitle_only'")
             conn.execute("UPDATE processing_jobs SET mode = 'full' WHERE mode IS NULL OR mode = ''")
             conn.execute("UPDATE creators SET mode = 'full' WHERE mode IS NULL OR mode = ''")
+
+            # 4. 分P（0.7.0）：给知识库条目加 page，便于同一视频的多个 P 各存一条总结。
+            entry_cols = {r[1] for r in conn.execute("PRAGMA table_info(knowledge_entries)")}
+            if "page" not in entry_cols:
+                conn.execute("ALTER TABLE knowledge_entries ADD COLUMN page INTEGER DEFAULT 1")
+
+            # 5. 老库可能还没建 video_parts（CREATE TABLE IF NOT EXISTS 已覆盖新库）
+            conn.execute('''
+            CREATE TABLE IF NOT EXISTS video_parts (
+                bvid TEXT NOT NULL,
+                page INTEGER NOT NULL,
+                cid TEXT,
+                title TEXT,
+                download_path TEXT,
+                audio_path TEXT,
+                transcript_path TEXT,
+                summary_path TEXT,
+                subtitle_source TEXT DEFAULT 'none',
+                processing_type TEXT DEFAULT 'none',
+                status TEXT DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP,
+                PRIMARY KEY (bvid, page)
+            )
+            ''')
             conn.commit()
         finally:
             conn.close()
@@ -1258,8 +1397,11 @@ class BilibiliKnowledgeBase:
             print(f"[备选arc/search] 调用失败: {e}")
             return []
 
-    def download_video(self, bvid: str) -> Optional[str]:
-        """下载B站视频(直接调用B站API获取视频流,无需yt-dlp)"""
+    def download_video(self, bvid: str, page: int = None) -> Optional[str]:
+        """下载B站视频(直接调用B站API获取视频流,无需yt-dlp)。
+
+        `page`：多P视频取第几 P，不传按单P处理（cid 用详情接口的顶层值，即 P1）。
+        """
         try:
             # 1. 获取视频信息
             print(f"获取视频信息: {bvid}")
@@ -1268,13 +1410,13 @@ class BilibiliKnowledgeBase:
                 print(f"无法获取视频信息: {bvid}")
                 return None
 
-            cid = video_info.get("cid") or self._get_cid(bvid)
+            cid = self._cid_for(video_info, page) or self._get_cid(bvid)
             if not cid:
-                print(f"无法获取CID: {bvid}")
+                print(f"无法获取CID: {bvid}{f' P{page}' if page else ''}")
                 return None
 
-            import re
-            safe_title = re.sub(r'[\\/:*?"<>|]', '_', video_info.get("title", bvid))[:100]
+            title = video_info.get("title") or bvid
+            creator = video_info.get("creator_name") or ""
 
             # 2. 获取播放链接(视频流+音频流)
             print(f"获取播放链接...")
@@ -1326,7 +1468,11 @@ class BilibiliKnowledgeBase:
 
             # 6. 合并音视频
             if has_audio:
-                final_path = os.path.join(self.config["download_dir"], resolve_filename(self.config["file_naming"]["video"], bvid=bvid, safe_title=safe_title))
+                final_path = self._artifact("video", bvid, title, page, ext="mp4",
+                                            creator_name=creator)
+                if not final_path:
+                    print(f"无法确定视频保存路径(目录创建失败): {bvid}")
+                    return None
                 print(f"\n合并音视频...")
                 success = self._merge_with_ffmpeg(temp_video_path, temp_audio_path, final_path)
 
@@ -1341,7 +1487,11 @@ class BilibiliKnowledgeBase:
                     return temp_video_path
             else:
                 # 没有音频,直接重命名
-                final_path = os.path.join(self.config["download_dir"], resolve_filename(self.config["file_naming"]["video"], bvid=bvid, safe_title=safe_title))
+                final_path = self._artifact("video", bvid, title, page, ext="mp4",
+                                            creator_name=creator)
+                if not final_path:
+                    print(f"无法确定视频保存路径(目录创建失败): {bvid}")
+                    return None
                 if os.path.exists(temp_video_path):
                     os.rename(temp_video_path, final_path)
                 print(f"视频下载完成: {final_path}")
@@ -1351,11 +1501,10 @@ class BilibiliKnowledgeBase:
             print(f"视频下载失败 {bvid}: {e}")
             return None
 
-    def download_audio_stream(self, bvid: str) -> Optional[str]:
+    def download_audio_stream(self, bvid: str, page: int = None) -> Optional[str]:
         """直接下载音频流(不下载视频),节省磁盘和带宽
         返回 m4a 音频文件路径,存放在 audio_dir/
         """
-        import re as _re
         try:
             # 1. 获取视频信息(取标题)
             print(f"获取视频信息: {bvid}")
@@ -1364,12 +1513,13 @@ class BilibiliKnowledgeBase:
                 print(f"无法获取视频信息: {bvid}")
                 return None
 
-            cid = video_info.get("cid") or self._get_cid(bvid)
+            cid = self._cid_for(video_info, page) or self._get_cid(bvid)
             if not cid:
-                print(f"无法获取CID: {bvid}")
+                print(f"无法获取CID: {bvid}{f' P{page}' if page else ''}")
                 return None
 
-            safe_title = _re.sub(r'[\\/:*?"<>|]', '_', video_info.get("title", bvid))[:100]
+            title = video_info.get("title") or bvid
+            creator_name = video_info.get("creator_name") or ""
 
             # 2. 获取 dash 播放链接
             print(f"获取音频流...")
@@ -1398,14 +1548,14 @@ class BilibiliKnowledgeBase:
 
             # 4. 下载音频(直接存到 audio_dir,扩展名根据 codec 判断)
             audio_ext = "m4a" if "mp4a" in codec.lower() else "mp3"
-            creator_name = video_info.get("creator_name", "未知")
-            publish_date = ""
-            if video_info.get("publish_time"):
-                if isinstance(video_info["publish_time"], datetime):
-                    publish_date = video_info["publish_time"].strftime("%Y%m%d")
-                else:
-                    publish_date = str(video_info["publish_time"])[:10].replace("-", "")
-            audio_path = os.path.join(self.config["audio_dir"], resolve_filename(self.config["file_naming"]["audio_stream"], bvid=bvid, safe_title=safe_title, ext=audio_ext, creator_name=creator_name, publish_date=publish_date))
+            audio_path = self._artifact("audio", bvid, title, page,
+                                        ext=audio_ext,
+                                        creator_name=creator_name,
+                                        publish_date=_publish_date_of(video_info),
+                                        template_key="audio_stream")
+            if not audio_path:
+                print(f"无法确定音频保存路径(目录创建失败): {bvid}")
+                return None
 
             print(f"\n下载音频流...")
             if not self._download_file(audio_url, audio_path, referer="https://www.bilibili.com/", fallback_url=f"https://www.bilibili.com/video/{bvid}", fallback_mode="audio"):
@@ -1417,6 +1567,57 @@ class BilibiliKnowledgeBase:
         except Exception as e:
             print(f"音频流下载失败 {bvid}: {e}")
             return None
+
+    def _meta_of(self, bvid: str) -> Dict:
+        """视频元数据（进程内缓存）。
+
+        命名与目录规则都要用到标题和博主名，同一个 bvid 在一次处理里会被问好几次
+        （下载、提音频、转写、整理、归档字幕）。不缓存就是四五个重复的网络请求。
+        取失败时缓存空字典，让上层退化到「只有 BV 号」而不是把报错当成标题。
+        """
+        cache = getattr(self, "_meta_cache", None)
+        if cache is None:
+            cache = self._meta_cache = {}
+        if bvid not in cache:
+            info = None
+            try:
+                info = self.get_video_info(bvid)
+            except Exception:
+                info = None
+            cache[bvid] = info if isinstance(info, dict) else {}
+        return cache[bvid]
+
+    def _artifact(self, kind: str, bvid: str, title: str, page: int = None,
+                  *, ext: str = "", creator_name: str = "", template_key: str = None,
+                  publish_date: str = "") -> str:
+        """产物落盘路径：单P走平铺命名，多P走「汇总文件夹/P{n}」。
+
+        全部写入点都必须经过这里，否则"文件名带标题/按博主分层/多P汇总"
+        三条规则就会在不同产物上各走一套。
+        """
+        if page:
+            return part_path(self.config, kind, bvid, title, page, ext=ext,
+                             creator_name=creator_name or None)
+        return artifact_path(self.config, kind, bvid, title, ext=ext,
+                             creator_name=creator_name or None,
+                             template_key=template_key, publish_date=publish_date)
+
+    def _cid_for(self, info: Dict, page: int = None) -> Optional[str]:
+        """取第 page P 的 cid；page 为空/1 时沿用详情接口的顶层 cid（即 P1）。"""
+        if page and page > 1:
+            for chunk in (info.get("pages") or []):
+                if int(chunk.get("page") or 0) == int(page):
+                    return str(chunk.get("cid") or "") or None
+            return None
+        return str((info or {}).get("cid") or "") or None
+
+    def _title_of(self, bvid: str) -> str:
+        """能用的标题；拿不到时退回 bvid（保证文件名不会变成 `_BV1xx.mp4` 这种残名）。"""
+        return str(self._meta_of(bvid).get("title") or "").strip() or bvid
+
+    def _creator_of(self, bvid: str) -> str:
+        """博主名（用于产物目录分层）；拿不到时返回空串，目录就不分层。"""
+        return str(self._meta_of(bvid).get("creator_name") or "").strip()
 
     def _get_cid(self, bvid: str) -> Optional[str]:
         """获取视频CID
@@ -1627,9 +1828,12 @@ class BilibiliKnowledgeBase:
             except Exception:
                 pass
 
-    def extract_audio(self, video_path: str, bvid: str) -> Optional[str]:
+    def extract_audio(self, video_path: str, bvid: str, page: int = None) -> Optional[str]:
         """从视频中提取音频(直接用subprocess避免ffmpeg-python的编码问题)"""
-        audio_path = os.path.join(self.config["audio_dir"], resolve_filename(self.config["file_naming"]["audio_extracted"], bvid=bvid))
+        audio_path = self._artifact("audio", bvid, self._title_of(bvid), page, ext="mp3",
+                                    creator_name=self._creator_of(bvid))
+        if not audio_path:
+            return None
 
         try:
             import subprocess
@@ -1649,18 +1853,13 @@ class BilibiliKnowledgeBase:
             print(f"音频提取失败 {bvid}: {e}")
             return None
 
-    def transcribe_audio(self, audio_path: str, bvid: str) -> Optional[str]:
+    def transcribe_audio(self, audio_path: str, bvid: str, page: int = None) -> Optional[str]:
         """语音转文字(whisper GPU/CPU)"""
         video_info = self.get_video_info(bvid) or {}
-        safe_title = re.sub(r'[\\/:*?"<>|]', '_', video_info.get("title", bvid))[:100]
-        creator_name = (video_info.get("creator_name") or "未知")
-        publish_date = ""
-        if video_info.get("publish_time"):
-            if isinstance(video_info["publish_time"], datetime):
-                publish_date = video_info["publish_time"].strftime("%Y%m%d")
-            else:
-                publish_date = str(video_info["publish_time"])[:10].replace("-", "")
-        transcript_path = os.path.join(self.config["transcript_dir"], resolve_filename(self.config["file_naming"]["transcript_raw"], bvid=bvid, safe_title=safe_title, creator_name=creator_name, publish_date=publish_date))
+        title = video_info.get("title") or bvid
+        transcript_path = self._artifact("transcript", bvid, title, page,
+                                         creator_name=video_info.get("creator_name") or "",
+                                         publish_date=_publish_date_of(video_info))
 
         try:
             # 自动检测 fp16 支持:GPU 可用时启用加速,CPU 模式或 int8 模式时关闭
@@ -1675,7 +1874,9 @@ class BilibiliKnowledgeBase:
             transcript = result["text"]
 
             with open(transcript_path, "w", encoding="utf-8") as f:
-                f.write(f"# {bvid} 语音转文字结果\n\n")
+                # 分P时把序号写进正文，否则同一视频的 P1/P2 文字稿开头一模一样
+                label = f"{bvid} P{page}" if page else bvid
+                f.write(f"# {title}（{label}）语音转文字结果\n\n")
                 f.write(transcript)
 
             print(f"语音转文字完成: {transcript_path}")
@@ -1706,7 +1907,8 @@ class BilibiliKnowledgeBase:
             print(f"转录修正失败: {e}")
             return None
 
-    def organize_transcript(self, corrected_text: str, bvid: str, video_info: Dict) -> Optional[str]:
+    def organize_transcript(self, corrected_text: str, bvid: str, video_info: Dict,
+                            page: int = None) -> Optional[str]:
         """步骤3:LLM结构化整理"""
         try:
             title = video_info.get("title", bvid)
@@ -1718,19 +1920,14 @@ class BilibiliKnowledgeBase:
 
             print(f"[OK] 步骤3/3:结构化整理完成 ({len(organized_text)} chars)")
 
-            # 保存文件
-            safe_title = re.sub(r"[\\\\/:*?\x22<>|]", "_", title)[:100]
-            creator_name = video_info.get("creator_name", "未知")
-            publish_date = ""
-            if video_info.get("publish_time"):
-                if isinstance(video_info["publish_time"], datetime):
-                    publish_date = video_info["publish_time"].strftime("%Y%m%d")
-                else:
-                    publish_date = str(video_info["publish_time"])[:10].replace("-", "")
-            output_filename = resolve_filename(self.config["file_naming"]["summary"], bvid=bvid, safe_title=safe_title, creator_name=creator_name, publish_date=publish_date)
-            summary_path = os.path.join(self.config["summary_dir"], output_filename)
+            # 保存文件（路径规则统一在 core.paths，文件名必带标题）
+            summary_path = self._artifact("summary", bvid, title, page,
+                                          creator_name=video_info.get("creator_name") or "",
+                                          publish_date=_publish_date_of(video_info))
             with open(summary_path, "w", encoding="utf-8") as f:
-                f.write(f"# {title}\n\n")
+                # 分P时补上 P 序号：多P视频每个 P 的总结标题不能完全相同
+                heading = f"{title} - P{page}" if page else title
+                f.write(f"# {heading}\n\n")
                 f.write(organized_text.strip())
 
             print(f"整理完成: {summary_path}")
@@ -1871,7 +2068,8 @@ class BilibiliKnowledgeBase:
         print(f"所有 LLM 端点均失败: {self.last_llm_error}")
         return None
 
-    def optimize_transcript_and_summarize(self, transcript_path: str, bvid: str, video_info: Dict) -> Optional[Tuple[str, str]]:
+    def optimize_transcript_and_summarize(self, transcript_path: str, bvid: str,
+                                          video_info: Dict, page: int = None) -> Optional[Tuple[str, str]]:
         """三步流水线:转录 -> 修正 -> 整理
         返回 (transcript_path, summary_path)
         """
@@ -1882,7 +2080,7 @@ class BilibiliKnowledgeBase:
                 return None
 
             # 步骤3:结构化整理
-            summary_path = self.organize_transcript(corrected_text, bvid, video_info)
+            summary_path = self.organize_transcript(corrected_text, bvid, video_info, page=page)
             if not summary_path:
                 return None
 
@@ -1891,14 +2089,18 @@ class BilibiliKnowledgeBase:
             print(f"文本处理流水线失败 {bvid}: {e}")
             return None
 
-    def save_to_knowledge_base(self, bvid: str, video_info: Dict, transcript_path: str, summary_path: str):
-        """入库：把这条视频的元数据写进 knowledge_entries 表。
+    def save_to_knowledge_base(self, bvid: str, video_info: Dict, transcript_path: str,
+                               summary_path: str, page: int = 1) -> bool:
+        """入库：把这条视频（该 P）的元数据写进 knowledge_entries 表。
 
         单一真源是数据库。历史上还会同步写一份 knowledge_base/{bvid}.json，
         但全代码没有任何地方回读它（与表里那一行内容完全相同），已移除。
+
+        `page`：多P视频的第几 P。每 P 一条独立条目，互不覆盖。
         """
         kb_entry = {
             "bvid": bvid,
+            "page": page or 1,
             "title": video_info["title"],
             "creator_name": video_info.get("creator_name", "未知"),
             "creator_uid": video_info["uid"],
@@ -1911,15 +2113,27 @@ class BilibiliKnowledgeBase:
         }
 
         conn = sqlite3.connect(self.config["database_path"])
-        cursor = conn.cursor()
-
-        cursor.execute('''
-        INSERT OR REPLACE INTO knowledge_entries (bvid, content_type, content)
-        VALUES (?, ?, ?)
-        ''', (bvid, "summary", json.dumps(kb_entry, ensure_ascii=False)))
-
-        conn.commit()
-        conn.close()
+        try:
+            # 分P：先删同 (bvid, page) 的旧条目再插入，等价于按 (bvid,page) 去重。
+            # 直接用 INSERT OR REPLACE 不行——knowledge_entries 的主键是自增 id，
+            # 没有 (bvid,page) 唯一约束，replace 只会不断追加。
+            conn.execute(
+                "DELETE FROM knowledge_entries WHERE bvid = ? AND content_type = 'summary'"
+                " AND COALESCE(page, 1) = ?",
+                (bvid, page or 1),
+            )
+            conn.execute(
+                "INSERT INTO knowledge_entries (bvid, content_type, content, page)"
+                " VALUES (?, ?, ?, ?)",
+                (bvid, "summary", json.dumps(kb_entry, ensure_ascii=False), page or 1),
+            )
+            conn.commit()
+            return True
+        except sqlite3.Error as exc:
+            print(f"入库失败 {bvid}{f' P{page}' if page else ''}: {exc}")
+            return False
+        finally:
+            conn.close()
 
 
     # ==================== 处理类型辅助方法 ====================
@@ -2049,7 +2263,29 @@ class BilibiliKnowledgeBase:
 
 
     # ==================== 核心处理方法 ====================
-    def process_single_video(self, bvid: str, keep_video: bool = None, stream_type: str = "video", process_mode: str = None) -> bool:
+    def _pages_to_process(self, bvid: str, pages: List[int] = None) -> List[Optional[int]]:
+        """决定这次要处理哪些 P。
+
+        - 单 P 视频 → [None]：走老的平铺逻辑，产物与升级前完全一致
+        - 多 P 视频 → [1..N]：每 P 独立走完五步，产物收进同一个汇总文件夹
+        - 显式 --pages → 只处理这些 P；越界直接报错，不能悄悄跳过
+          （静默跳过会让人以为"处理过了"，实际一个都没动）
+        """
+        info = self._meta_of(bvid)
+        total = len(info.get("pages") or [])
+        if total <= 1:
+            if pages:
+                raise ValueError(f"该视频没有分P（共 {total or 1} P），不能指定 --pages")
+            return [None]
+        if pages:
+            invalid = [p for p in pages if p < 1 or p > total]
+            if invalid:
+                raise ValueError(f"分P越界: {invalid}；该视频共 {total} P")
+            return list(pages)
+        return list(range(1, total + 1))
+
+    def process_single_video(self, bvid: str, keep_video: bool = None, stream_type: str = "video",
+                             process_mode: str = None, pages: List[int] = None) -> bool:
         """单视频处理入口 —— 委托给五步流水线（合并 阶段2）。
 
         三种业务方式（与需求确认一致）：
@@ -2057,27 +2293,47 @@ class BilibiliKnowledgeBase:
           - subtitle 只取字幕：步骤 1→2→3（官方字幕优先，Whisper 兜底）
           - video    只下视频：步骤 2
 
+        多 P 视频默认逐 P 全部处理；`pages` 可限定只跑某几个 P。
         """
 
         from core.pipeline import Pipeline, TaskSpec
 
-        spec = TaskSpec.from_legacy(
-            bvid, process_mode, stream_type=stream_type, keep_video=keep_video
-        )
         try:
-            result = Pipeline(self).run(spec)
-        except Exception as exc:  # 编排层自身异常：不吞，但要给出可操作的提示
-            print(f"\n[流水线异常] {bvid}: {type(exc).__name__}: {exc}")
-            print("  这是编排层自身的问题，请把上面的异常信息反馈出来")
+            page_list = self._pages_to_process(bvid, pages)
+        except ValueError as exc:
+            print(f"\n[分P参数错误] {bvid}: {exc}")
             return False
 
-        self._last_pipeline_result = result
-        print(f"\n处理结果: {result.summary_line()}")
-        if result.requires_review:
-            print("  [!] 字幕被标记为「需人工确认」，已采用，请复核文字稿质量")
-        if result.needs_user:
-            print(f"  [!] 需要你决定：{result.message}")
-        return result.ok
+        if len(page_list) > 1:
+            print(f"该视频共 {len(page_list)} 个分P，逐个处理: {page_list}")
+
+        results = []
+        for page in page_list:
+            label = f"{bvid} P{page}" if page else bvid
+            spec = TaskSpec.from_legacy(
+                bvid, process_mode, stream_type=stream_type, keep_video=keep_video, page=page
+            )
+            try:
+                result = Pipeline(self).run(spec)
+            except Exception as exc:  # 编排层自身异常：不吞，但要给出可操作的提示
+                print(f"\n[流水线异常] {label}: {type(exc).__name__}: {exc}")
+                print("  这是编排层自身的问题，请把上面的异常信息反馈出来")
+                return False
+
+            results.append(result)
+            print(f"\n处理结果: {result.summary_line()}")
+            if result.requires_review:
+                print("  [!] 字幕被标记为「需人工确认」，已采用，请复核文字稿质量")
+            if result.needs_user:
+                print(f"  [!] 需要你决定：{result.message}")
+                # Cookie 失效/限流：后面每个 P 都会得到同样结果，别再打一遍接口
+                break
+
+        # 单P 保持旧契约（_last_pipeline_result 是唯一结果）；
+        # 多P 额外提供列表，供 CLI 组装 parts 字段。
+        self._last_pipeline_results = results
+        self._last_pipeline_result = results[-1] if results else None
+        return bool(results) and all(r.ok for r in results)
 
 
 
@@ -2114,6 +2370,7 @@ class BilibiliKnowledgeBase:
                     "favorite_count": info["stat"]["favorite"],
                     "share_count": info["stat"]["share"],
                     "cid": str(info.get("cid", "")),
+                    "pages": _norm_pages(info.get("pages")),
                 }
         except Exception:
             pass  # 落到 fallback
@@ -2141,6 +2398,7 @@ class BilibiliKnowledgeBase:
                     "favorite_count": stat.get("favorite", 0),
                     "share_count": stat.get("share", 0),
                     "cid": str(info.get("cid", "")),
+                    "pages": _norm_pages(info.get("pages")),
                 }
         except Exception as e:
             print(f"获取视频信息失败(已尝试 web-interface + bilibili_api): {e}")
@@ -2311,7 +2569,8 @@ class BilibiliKnowledgeBase:
 
     def check_creator_updates(self, uid_list: List[str] = None, enqueue: bool = True,
                                check_mode: str = "recent", check_limit: int = 0,
-                               check_hours: int = 24) -> List[Dict]:
+                               check_hours: int = 24,
+                               since: str = None, after_bvid: str = None) -> List[Dict]:
         """检查博主新视频(检查阶段,不处理)
 
         三种模式:
@@ -2319,9 +2578,20 @@ class BilibiliKnowledgeBase:
         - "latest": 获取最新 check_limit 条视频(固定数量)
         - "recent": 获取近 check_hours 小时内发布的视频(时间窗口,check_limit=0 表示不限量)
 
+        下界过滤(可选,与上面三种模式叠加,取更严格的那个):
+        - since: "2026-11-01"(含当天) 或完整 ISO 时间
+        - after_bvid: 该 BV 号之后发布的视频(不含它自己)
+
         uid_list: None=所有订阅博主, str=单个UID, List[str]=多个UID
         enqueue: 是否将新视频加入处理队列
         """
+        # 下界解析放在查询博主之前：参数写错要立刻报错，
+        # 不能查了一圈、跑了一堆网络请求之后才说 --since 格式不对。
+        lower_bound, bound_inclusive = self._resolve_lower_bound(since, after_bvid)
+        if lower_bound is not None:
+            print(f"时间下界: 只处理 {lower_bound.strftime('%Y-%m-%d %H:%M')} "
+                  f"{'及之后' if bound_inclusive else '之后'}发布的视频")
+
         conn = sqlite3.connect(self.config["database_path"])
         cursor = conn.cursor()
 
@@ -2395,6 +2665,15 @@ class BilibiliKnowledgeBase:
                 if cursor.fetchone():
                     continue
 
+                # 时间下界（--since / --after-bvid）。用 continue 而不是把 include 置 False，
+                # 是为了不推进 new_latest_pub —— 被下界挡掉的视频不该影响增量水位线。
+                if lower_bound is not None:
+                    if bound_inclusive:
+                        if pub_time < lower_bound:
+                            continue
+                    elif pub_time <= lower_bound:
+                        continue
+
                 include = False
                 if check_mode == "incremental":
                     if last_pub is None or pub_time > last_pub:
@@ -2440,6 +2719,55 @@ class BilibiliKnowledgeBase:
 
         self._last_check_errors = errors
         return updated_creators
+
+    def _resolve_lower_bound(self, since: str = None, after_bvid: str = None):
+        """把 --since / --after-bvid 解析成一个时间下界，返回 (datetime|None, 是否含该时刻)。
+
+        两个都给时取更严格的那个：先各算各的下界，再取较晚的时刻；
+        时刻相同时按「不含」处理（少处理一条可以补跑，多处理会污染队列）。
+        解析失败直接抛 ValueError —— 静默当成「无下界」会把博主的全部历史
+        视频一次性塞进队列，这是最坏的一种"看起来成功"。
+        """
+        bounds = []
+        if since:
+            raw_since = str(since).strip()
+            try:
+                if len(raw_since) == 10:
+                    bounds.append((datetime.strptime(raw_since, "%Y-%m-%d"), True))
+                else:
+                    bounds.append((datetime.fromisoformat(raw_since), True))
+            except ValueError:
+                raise ValueError(
+                    f"--since 格式不对: {since}；应形如 2026-11-01 或 2026-11-01T08:30"
+                ) from None
+        if after_bvid:
+            anchor = str(after_bvid).strip()
+            anchor_time = self._publish_time_of(anchor)
+            if anchor_time is None:
+                raise ValueError(
+                    f"--after-bvid 查不到该视频的发布时间: {anchor}；"
+                    f"请确认 BV 号，或改用 --since 2026-11-01"
+                )
+            bounds.append((anchor_time, False))
+        if not bounds:
+            return None, True
+        return max(bounds, key=lambda item: (item[0], not item[1]))
+
+    def _publish_time_of(self, bvid: str) -> Optional[datetime]:
+        """查某个视频的发布时间：先查库，库里没有（或为空）再问接口。"""
+        conn = sqlite3.connect(self.config["database_path"])
+        try:
+            row = conn.execute("SELECT publish_time FROM videos WHERE bvid = ?",
+                               (bvid,)).fetchone()
+        except sqlite3.Error:
+            row = None
+        finally:
+            conn.close()
+        parsed = _parse_datetime(row[0] if row else None)
+        if parsed:
+            return parsed
+        info = self.get_video_info(bvid) or {}
+        return _parse_datetime(info.get("publish_time"))
 
     def _update_creator_crawled_at(self, uid: str):
         """更新博主最后爬取时间"""
@@ -3407,6 +3735,8 @@ def build_parser():
                       help="处理完成后删除原视频文件(覆盖默认配置)")
     mode.add_argument("--output-summary", action="store_true",
                       help="处理完成后输出总结内容(用于IM返回)")
+    mode.add_argument("--pages", metavar="1,3-5",
+                      help="只处理指定分P(如 1,3 或 2-4)；默认整个视频的所有P")
     mode.add_argument("--limit", type=int, default=20,
                       help="爬取视频数量限制(仅对博主有效,默认 20)")
 
@@ -3422,6 +3752,10 @@ def build_parser():
                                 "仅 latest/recent 模式有效)")
     subscribe.add_argument("--check-hours", type=int, default=24,
                            help="--check-mode recent 时的时间窗口(小时,默认24)")
+    subscribe.add_argument("--since", metavar="YYYY-MM-DD",
+                           help="--check-updates 的下界: 只处理该日期(含当天)之后发布的视频")
+    subscribe.add_argument("--after-bvid", metavar="BV号",
+                           help="--check-updates 的下界: 只处理该视频之后发布的视频(不含它自己)")
     subscribe.add_argument("--uid", action="append", default=[],
                            help="指定博主UID(可重复,用于--check-updates过滤)")
 
@@ -3602,8 +3936,17 @@ def cmd_check_updates(config, kb, args, out) -> int:
     uid_filter = args.uid[0] if len(args.uid) == 1 else args.uid if args.uid else None
     print(f"检查订阅博主更新... "
           f"{'(指定博主: ' + str(uid_filter) + ')' if uid_filter else '(全部博主)'}")
-    updates = kb.check_creator_updates(uid_list=uid_filter, check_mode=args.check_mode,
-                                       check_limit=args.check_limit, check_hours=args.check_hours)
+    try:
+        updates = kb.check_creator_updates(uid_list=uid_filter, check_mode=args.check_mode,
+                                           check_limit=args.check_limit,
+                                           check_hours=args.check_hours,
+                                           since=args.since, after_bvid=args.after_bvid)
+    except ValueError as exc:
+        # 下界参数写错：当场停下并说清楚。
+        # 若静默忽略，结果就是"没发现新视频"，用户会以为博主真的没更新。
+        print(f"参数错误: {exc}")
+        return out.finish({"command": "check-updates", "status": "error",
+                           "message": str(exc)}, 1)
     errors = getattr(kb, "_last_check_errors", []) or []
     if updates:
         print("\n发现更新的博主:")
@@ -3625,6 +3968,10 @@ def cmd_check_updates(config, kb, args, out) -> int:
         # checked_ok=false 表示结果不可信(有博主没查成功),agent 不要当成"确实没更新"
         "checked_ok": not errors,
     }
+    if args.since:
+        payload["since"] = args.since
+    if args.after_bvid:
+        payload["after_bvid"] = args.after_bvid
     if errors:
         payload["errors"] = errors
     return out.finish(payload)
@@ -3662,19 +4009,49 @@ def _process_one_video(config, kb, args, input_str, content, mode, keep_video) -
     合并后这里不再各写一套下载/字幕逻辑：产物探测、处理类型、错误码只有一处实现。
     """
     print(f"处理方式: {mode}")
+    try:
+        page_filter = _parse_pages(getattr(args, "pages", None))
+    except ValueError as exc:
+        print(f"参数错误: {exc}")
+        return {"input": input_str, "input_type": "video", "status": "failed",
+                "mode": mode, "error_code": "bad_pages", "message": str(exc)}
+
     ok = kb.process_single_video(content, keep_video=keep_video,
-                                 stream_type=args.stream_type, process_mode=mode)
-    res = getattr(kb, "_last_pipeline_result", None)
-    snap = ArtifactProbe(kb.config).snapshot(content)
+                                 stream_type=args.stream_type, process_mode=mode,
+                                 pages=page_filter)
+    results = getattr(kb, "_last_pipeline_results", None) or []
+    res = results[-1] if results else getattr(kb, "_last_pipeline_result", None)
+    multi = len(results) > 1
+    probe = ArtifactProbe(kb.config)
+    # 多P时顶层 artifacts 给第 1 P 的，老消费方仍能拿到一份路径；
+    # 完整明细在 parts 里。
+    snap = probe.snapshot(content, 1) if multi else probe.snapshot(content)
     existed = bool(res and res.step(1) and res.step(1).status == "skipped")
 
     payload: Dict[str, Any] = {
         "input": input_str,
         "input_type": "video",
+        # 标题写进契约：以前只有裸 BV 号，agent 拿到结果也不知道处理的是哪个视频
+        "title": getattr(res, "title", "") or "",
         "status": "success" if ok else "failed",
         "mode": mode,
         "artifacts": {k: v for k, v in snap.items() if v},
     }
+    if multi:
+        payload["pages_total"] = len(results)
+        payload["pages_ok"] = sum(1 for r in results if r.ok)
+        payload["parts"] = [
+            {
+                "page": r.page,
+                "title": getattr(r, "part_title", "") or "",
+                "status": "success" if r.ok else "failed",
+                "processing_type": r.processing_type,
+                "artifacts": {k: v for k, v in (r.artifacts or {}).items() if v},
+                **({"error_code": r.error_code} if r.error_code else {}),
+                **({"message": r.message} if r.message else {}),
+            }
+            for r in results
+        ]
     if res is not None:
         payload["steps"] = [str(x) for x in res.steps]
         if res.error_code:
@@ -3685,8 +4062,12 @@ def _process_one_video(config, kb, args, input_str, content, mode, keep_video) -
             payload["requires_review"] = True
             payload["review_reasons"] = res.review_reasons
 
+    # source 是给 agent 看的"这份文字稿从哪来"：existing=本来就有，
+    # engine=内置字幕引擎抓到的官方/AI 字幕，whisper=语音转写兜底。
+    # 0.7.1 前这里写的是 "content-processor"（外部技能名），技能已删除，
+    # 继续输出那个名字只会让人以为还要去调一个不存在的技能。
     payload["source"] = ("existing" if existed
-                         else "content-processor" if (res and res.subtitle_source == "cp")
+                         else "engine" if (res and res.subtitle_source == "cp")
                          else "whisper" if (res and res.subtitle_source == "whisper")
                          else "none")
 
@@ -3791,16 +4172,14 @@ def _print_summaries(config, results: List[Dict[str, Any]]) -> None:
 
         video_info = result.get("video_info", {}) or {}
         bvid = video_info.get("bvid") or _bvid_of(result.get("input", ""))
-        title = video_info.get("title") or (result.get("artifacts") or {}).get("_title") or "未知标题"
+        title = (video_info.get("title") or result.get("title")
+                 or (result.get("artifacts") or {}).get("_title") or "未知标题")
         # 直接按产物探测定位：三种方式写出来的文件名都认
         summary_path = (result.get("artifacts") or {}).get("summary")
         if not summary_path and bvid:
             summary_path = ArtifactProbe(config).snapshot(bvid).get("summary")
         if not summary_path and bvid:
-            naming = config.get("file_naming", {})
-            summary_path = os.path.join(config["summary_dir"], resolve_filename(
-                naming.get("summary", "{safe_title}_{bvid}.md"),
-                bvid=bvid, safe_title=re.sub(r'[\\/:*?"<>|]', '_', title)[:100]))
+            summary_path = artifact_path(config, "summary", bvid, title)
 
         print(f"### {title}")
         print(f"链接: {result.get('input')}\n")

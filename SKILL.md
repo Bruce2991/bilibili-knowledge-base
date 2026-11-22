@@ -1,7 +1,7 @@
 ---
 name: bilibili-knowledge-base
 description: 自动构建 B 站视频个人知识库。输入 B 站视频链接/BV号/博主UID，自动下载视频或音频流、Whisper 语音转文字、LLM 生成结构化总结，存入 SQLite 知识库。支持 UP 主批量爬取与订阅更新、处理队列、yt-dlp 断点续传 fallback、412 限流退避。跨平台可移植（Windows/macOS/Linux），依赖按需加载，未装 torch/whisper 时下载与查询类命令仍可用。Use when 用户需要处理 B 站视频、下载 B 站视频/字幕、整理 B 站内容为笔记或知识库、订阅 B 站 UP 主更新、把视频转成文字稿。触发条件：B 站链接、BV 号、space.bilibili.com 主页、"下载这个视频"、"整理这个视频"、"提取字幕"、"订阅这个 UP 主"、"建知识库"等。
-version: 0.6.4
+version: 0.7.1
 ---
 
 # Bilibili Knowledge Base Skill
@@ -11,6 +11,10 @@ version: 0.6.4
 > ⚡ **所有命令统一走这个入口**（会自动建虚拟环境、装依赖）：
 > `python scripts/run.py <命令>`
 > 直接调用 `scripts/bilibili_knowledge_base.py` 也可以，但首次使用建议用 `run.py`。
+>
+> 📦 **字幕引擎已内置在本 skill 里**（`engine/`），取字幕、下载、转写、总结全部在本 skill 内完成。
+> **不要调用 `bilibili-content-processor` 或任何其它外部技能**——它已整包并入本 skill 并被删除，
+> 去调它只会得到"技能不存在"，或者把流程走成另一条路。
 
 ---
 
@@ -99,7 +103,7 @@ python scripts/run.py --doctor
 
 - **多视频队列处理**：支持一次性输入多个视频链接，自动逐个处理
 - **三种处理方式**：`--mode subtitle` 只取字幕 / `--mode video` 只下视频 / `--mode full` 字幕+总结（默认）
-- **字幕优先**：先走官方字幕接口；只有「确实没字幕」才自动转写兜底。
+- **字幕优先**：先走官方字幕接口（内置引擎 `engine/`，进程内调用，不依赖任何外部技能）；只有「确实没字幕」才自动转写兜底。
   **Cookie 失效或限流不会偷偷转写**，而是停下来要你决定（换 Cookie / 延后 / 加 `--allow-guest`）
 - **音频流模式**：支持 `--stream-type audio` 直接下载音频流，不下载视频，节省磁盘和带宽
 - **单视频全流程**：输入视频链接/BV号，一键完成下载 → 提取音频 → 转文字 → LLM优化+总结 → 存储
@@ -234,7 +238,7 @@ python scripts/run.py BV1xx411c7mD BV2xx411c8mE --output-summary
 # 多个视频，只下载不处理
 python scripts/run.py https://www.bilibili.com/video/BV1xx411c7mD https://www.bilibili.com/video/BV2xx411c8mE --mode video
 
-# 只获取字幕（调用 bilibili-content-processor，已有字幕时自动跳过）
+# 只获取字幕（走内置字幕引擎，已有字幕时自动跳过）
 python scripts/run.py BV1xx411c7mD --mode subtitle
 
 # 订阅博主，每天检查更新
@@ -470,7 +474,7 @@ process_input(BV号)
 | 字段 | 类型 | 说明 |
 |------|------|------|
 | `processing_type` | TEXT | 视频处理类型枚举：<br>`none`（从未处理）<br>`download_only`（只下载了视频/音频）<br>`subtitle_only`（已获取字幕）<br>`full`（完整流程）|
-| `subtitle_source` | TEXT | 字幕来源：<br>`none`（无字幕）<br>`cp`（bilibili-content-processor）<br>`whisper`（Whisper 音频识别）<br>`manual`（手动导入）|
+| `subtitle_source` | TEXT | 字幕来源：<br>`none`（无字幕）<br>`cp`（内置字幕引擎抓到的官方/AI 字幕）<br>`whisper`（Whisper 音频识别）<br>`manual`（手动导入）|
 | `process_mode` | TEXT | 队列任务的处理模式：<br>`download_only` / `subtitle_only` / `full`（默认 `full`）|
 | `output_root` | TEXT | 该任务的输出根目录，`NULL` 时使用全局 `data_root` |
 
@@ -510,18 +514,49 @@ JSON 输出里对应的字段：
  "needs_user": true, "steps": ["[1]字幕:failed"], "source": "none"}
 ```
 
+`source` 取值：`existing`（产物本来就有）/ `engine`（内置字幕引擎抓到的官方或 AI 字幕）/
+`whisper`（语音转写兜底）/ `none`。
+
+多 P 视频的结果里还会多两个字段：`pages_total` / `pages_ok`，以及逐 P 明细 `parts`：
+
+```json
+{"status": "success", "pages_total": 3, "pages_ok": 3,
+ "parts": [{"page": 1, "title": "0-Introduction 介绍", "status": "success",
+            "processing_type": "full", "artifacts": {...}},
+           {"page": 2, "title": "1-为什么AI智能体需要记忆", "status": "success",
+            "processing_type": "full", "artifacts": {...}}]}
+```
+
 `requires_review=true` 表示字幕**已采用**但关键词匹配度低，需要你复核文字稿质量，不要跳过。
 
 ## 输出目录结构
 
+**所有产物文件名 = 标题前 20 字 + BV 号**，光看文件名就能认出是哪个视频。
+
 ```
 DATA_ROOT/
-├── downloads/      # 下载的视频文件（默认保留，keep_video: true）
-├── audio/          # 提取的MP3音频
-├── transcripts/    # 转录文本（_raw.md 原始 + _优化版.md 优化后）
-├── summaries/      # 内容总结（bvid.md）+ 待处理Prompt（bvid_prompt.md）
-└── bilibili_kb.db  # SQLite 数据库（视频/博主/知识条目/队列，唯一真源）
+├── downloads/          # 视频
+│   └── 某UP主/         # 按博主分层（file_layout.organize_by_creator，默认开）
+│       ├── 标题前20字_BV1xx411c7mD.mp4            # 单P 视频
+│       └── 标题前20字_BV1xx411c7mD/               # 多P 视频：一个视频一个文件夹
+│           ├── 标题前20字_BV1xx411c7mD_P1.mp4
+│           └── 标题前20字_BV1xx411c7mD_P2.mp4
+├── audio/              # 音频（同结构）
+├── transcripts/        # 文字稿：标题前20字_BV_raw.md / …_P2_raw.md
+├── summaries/          # 总结：标题前20字_BV.md / …_P2.md
+└── bilibili_kb.db      # SQLite 数据库（视频/分P/知识条目/队列，唯一真源）
 ```
+
+- 升级前的旧文件（如 `BV1xx411c7mD_raw.md`、`P2.mp4`）**仍被识别为已存在**，不会重下一遍。
+  想统一成新命名就跑一次迁移脚本（可先 `--dry-run` 看会改哪些）：
+  ```bash
+  python scripts/migrate_part_titles.py --data-root DATA_ROOT --dry-run
+  python scripts/migrate_part_titles.py --data-root DATA_ROOT
+  ```
+  它会顺带把数据库里空着的分P 标题（`video_parts.title`）和 `cid` 补上，改名前自动备份数据库。
+- 多 P 视频每个 P 都是完整的五步流程：独立文字稿、独立总结、独立入库条目（`video_parts` 表）。
+  分P 行里会记下这一 P 的标题（如 `1-为什么AI智能体需要记忆`），日志里也一并打出来，
+  不用靠 `P7` 这种序号去回忆第 7 集讲了什么。
 
 ## 自测
 

@@ -56,6 +56,10 @@ class VideoInfo(BaseModel):
     tag: str = ""
     tname: str = ""  # 分区名（如 "知识"）
     cover: str = ""
+    # KB 合并版新增：请求的是第几 P（1 表示不分 P 或第 1 P）。
+    # cid/duration 已经按 page 取好，这里只用于回显与落库。
+    page: int = 1
+    part_title: str = ""  # 该 P 的分集标题（单 P 视频为空）
 
     @property
     def pubdate_str(self) -> str:

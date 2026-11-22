@@ -204,11 +204,24 @@ node_path: ""
 # ============================================================================
 
 file_naming:
+  # 所有产物都带标题：{标题前20字}_{BV}，光看文件名就能认出是哪个视频。
+  # 标题由程序统一清洗（去 , / : * ? " < > | 等非法字符）、按字符截断到 20 个。
   video: "{safe_title}_{bvid}.mp4"
-  audio_extracted: "{bvid}.mp3"
+  audio_extracted: "{safe_title}_{bvid}.mp3"
   audio_stream: "{safe_title}_{bvid}.{ext}"
-  transcript_raw: "{bvid}_raw.md"
+  transcript_raw: "{safe_title}_{bvid}_raw.md"
   summary: "{safe_title}_{bvid}.md"
+
+# ============================================================================
+# 十一、目录布局
+# organize_by_creator:
+#   true  → 产物按博主名再分一层：downloads/某UP主/标题_BV.mp4
+#   false → 所有产物平铺在各自根目录下
+# 无论开关如何，探测器都会连带扫描子目录，历史文件不会因为改布局而重下。
+# ============================================================================
+
+file_layout:
+  organize_by_creator: true
 
 
 # ============================================================================

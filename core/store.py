@@ -14,46 +14,30 @@ from __future__ import annotations
 import fnmatch
 import os
 import sqlite3
-from pathlib import Path
 from typing import Any, Optional
 
-# 产物种类 → (目录配置键, 数据库列, 文件命名模板键)
-_KIND_MAP: dict[str, tuple[str, str, str]] = {
-    "video": ("download_dir", "download_path", "video"),
-    "audio": ("audio_dir", "audio_path", "audio_extracted"),
-    "transcript": ("transcript_dir", "transcript_path", "transcript_raw"),
-    "summary": ("summary_dir", "summary_path", "summary"),
-}
+# 命名/路径规则统一由 core.paths 提供；这里 re-export 是为了不破坏既有导入点
+# （scripts/ 与 tests/ 里既有 `from core.store import render_filename` 的用法）。
+from .paths import (  # noqa: F401
+    DEFAULT_TEMPLATES,
+    KINDS as _KIND_MAP,
+    artifact_path,
+    base_dir,
+    column_of,
+    part_group,
+    part_path,
+    part_patterns,
+    pattern_candidates,
+    render_filename,
+    safe_title,
+    template_of,
+)
 
 # 处理类型取值（对外保持与旧版一致，避免破坏已有查询/展示）
 TYPE_NONE = "none"
 TYPE_DOWNLOAD_ONLY = "download_only"
 TYPE_SUBTITLE_ONLY = "subtitle_only"
 TYPE_FULL = "full"
-
-
-def render_filename(template: str, bvid: str, safe_title: str = "", ext: str = "", **extra: Any) -> str:
-    """按模板渲染文件名；缺变量时退化为安全默认名（与旧实现一致）。"""
-    vars_dict = {"bvid": bvid, "safe_title": safe_title, "ext": ext}
-    vars_dict.update(extra)
-    try:
-        return template.format(**vars_dict)
-    except (KeyError, IndexError):
-        return f"{safe_title}_{bvid}.md" if safe_title else f"{bvid}.md"
-
-
-def _pattern_of(template: str, bvid: str) -> str:
-    """把命名模板变成 fnmatch 模式：除 bvid 外全部当通配符。"""
-    out = template
-    for token in ("{safe_title}", "{ext}", "{creator_name}", "{publish_date}"):
-        out = out.replace(token, "*")
-    out = out.replace("{bvid}", bvid)
-    # 模板里若还有别的占位符，一并视作通配
-    while "{" in out and "}" in out:
-        start = out.index("{")
-        end = out.index("}", start)
-        out = out[:start] + "*" + out[end + 1 :]
-    return out
 
 
 class ArtifactProbe:
@@ -72,27 +56,35 @@ class ArtifactProbe:
     # ---------- 内部 ----------
 
     def _dir_of(self, kind: str) -> str:
-        dir_key, _, _ = _KIND_MAP[kind]
-        return str(self.config.get(dir_key) or "")
+        return base_dir(self.config, kind)
 
     def _column_of(self, kind: str) -> str:
-        return _KIND_MAP[kind][1]
+        return column_of(kind)
 
     def _template_of(self, kind: str) -> str:
-        naming = self.config.get("file_naming") or {}
-        return str(naming.get(_KIND_MAP[kind][2]) or "")
+        return template_of(self.config, kind)
 
-    def _db_path(self, kind: str, bvid: str) -> Optional[str]:
-        """从数据库取记录的路径；无记录/无库时返回 None（不抛异常）。"""
+    def _db_path(self, kind: str, bvid: str, page: Optional[int] = None) -> Optional[str]:
+        """从数据库取记录的路径；无记录/无库时返回 None（不抛异常）。
+
+        `page` 为 None 时查 `videos`（单 P 视频）；给了 page 就查 `video_parts`
+        （多 P 视频的每一 P 各有一行）。表不存在时按"没记录"处理，不崩。
+        """
         if not self._db or not os.path.isfile(self._db):
             return None
         column = self._column_of(kind)
         try:
             conn = sqlite3.connect(self._db)
             try:
-                row = conn.execute(
-                    f"SELECT {column} FROM videos WHERE bvid = ?", (bvid,)
-                ).fetchone()
+                if page is None:
+                    row = conn.execute(
+                        f"SELECT {column} FROM videos WHERE bvid = ?", (bvid,)
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        f"SELECT {column} FROM video_parts WHERE bvid = ? AND page = ?",
+                        (bvid, page),
+                    ).fetchone()
             finally:
                 conn.close()
         except sqlite3.Error:
@@ -101,22 +93,44 @@ class ArtifactProbe:
             return str(row[0])
         return None
 
-    def _scan(self, kind: str, bvid: str) -> Optional[str]:
-        """按命名规则在目标目录里找文件（DB 没记时的兜底）。"""
-        directory = self._dir_of(kind)
-        template = self._template_of(kind)
-        if not directory or not template or not os.path.isdir(directory):
-            return None
-        pattern = _pattern_of(template, bvid)
+    def _db_title(self, bvid: str) -> str:
+        """取视频标题（用来拼多 P 汇总文件夹名）。"""
+        if not self._db or not os.path.isfile(self._db):
+            return ""
         try:
-            names = os.listdir(directory)
-        except OSError:
+            conn = sqlite3.connect(self._db)
+            try:
+                row = conn.execute("SELECT title FROM videos WHERE bvid = ?", (bvid,)).fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return ""
+        return str(row[0] or "") if row else ""
+
+    def _scan(self, kind: str, bvid: str) -> Optional[str]:
+        """按命名规则在目标目录里找文件（DB 没记时的兜底）。
+
+        两个变化（0.7.0）：
+        - **递归**扫子目录。产物现在可能落在博主目录或多 P 汇总文件夹里，
+          只 listdir 顶层会漏掉它们，进而把已有产物判成缺失、重下一遍。
+        - **多模式**匹配。同时认可当前模板与 0.7.0 之前的命名，
+          老文件（如 `BV1xx_raw.md`）升级后仍然算「已存在」。
+        """
+        directory = self._dir_of(kind)
+        if not directory or not os.path.isdir(directory):
             return None
-        hits = [
-            os.path.join(directory, name)
-            for name in names
-            if fnmatch.fnmatch(name, pattern) and os.path.isfile(os.path.join(directory, name))
-        ]
+        patterns = pattern_candidates(self.config, kind, bvid)
+        if not patterns:
+            return None
+
+        hits: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(directory):
+            # 跳过 .engine_* 这类隐藏临时目录与 .kb-backup：里面是同名副本，
+            # 命中会让人误以为产物已经归档好了。
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for name in filenames:
+                if any(fnmatch.fnmatch(name, p) for p in patterns):
+                    hits.append(os.path.join(dirpath, name))
         if not hits:
             return None
         # 多个命中取最新修改的（历史遗留文件可能同名多份）
@@ -124,52 +138,73 @@ class ArtifactProbe:
 
     # ---------- 对外 ----------
 
-    def probe(self, kind: str, bvid: str) -> Optional[str]:
-        """返回产物路径：DB 记录优先，其次按命名规则扫描，都没有则 None。"""
+    def probe(self, kind: str, bvid: str, page: Optional[int] = None) -> Optional[str]:
+        """返回产物路径：DB 记录优先，其次按命名规则扫描，都没有则 None。
+
+        `page` 为 None 走单 P 逻辑（`videos` 表 + 平铺/递归扫描）；
+        给了 page 走多 P 逻辑（`video_parts` 表 + 汇总文件夹里的 `P{n}.*`）。
+        """
         if kind not in _KIND_MAP:
             raise ValueError(f"未知产物类型: {kind}")
+
+        if page is not None:
+            recorded = self._db_path(kind, bvid, page)
+            if recorded and os.path.isfile(recorded):
+                return recorded
+            return self._scan_part(kind, bvid, page)
 
         recorded = self._db_path(kind, bvid)
         if recorded and os.path.isfile(recorded):
             return recorded
 
-        # 音频有一层特例：可能是 .mp3（提取）也可能是 .m4a（直接下的音频流）
-        found = self._scan(kind, bvid)
-        if found:
-            return found
-        if kind == "audio":
-            naming = self.config.get("file_naming") or {}
-            stream_template = str(naming.get("audio_stream") or "")
-            directory = self._dir_of("audio")
-            if directory and stream_template and os.path.isdir(directory):
-                pattern = _pattern_of(stream_template, bvid)
-                hits = [
-                    os.path.join(directory, n)
-                    for n in os.listdir(directory)
-                    if fnmatch.fnmatch(n, pattern)
-                ]
-                if hits:
-                    return max(hits, key=os.path.getmtime)
-        return None
+        # 音频不用再单开分支：可能是 .mp3（提取）也可能是 .m4a（直接下的音频流），
+        # pattern_candidates 已经把 audio_stream 模板一并纳入了。
+        return self._scan(kind, bvid)
 
-    def exists(self, kind: str, bvid: str) -> bool:
-        return self.probe(kind, bvid) is not None
+    def _scan_part(self, kind: str, bvid: str, page: int) -> Optional[str]:
+        """在多 P 汇总文件夹里找第 page P 的产物。
 
-    def snapshot(self, bvid: str) -> dict[str, Optional[str]]:
+        只看「文件夹名正好等于 `{标题20}_{BV}`」的目录，这样带不带博主层都能命中，
+        又不会误抓同名的其它文件（比如单 P 版本的标题同名文件）。
+        """
+        directory = self._dir_of(kind)
+        if not directory or not os.path.isdir(directory):
+            return None
+        patterns = part_patterns(kind, page, bvid)
+        if not patterns:
+            return None
+        group = part_group(self._db_title(bvid), bvid)
+
+        hits: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(directory):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            if os.path.basename(dirpath) != group:
+                continue
+            for name in filenames:
+                if any(fnmatch.fnmatch(name, p) for p in patterns):
+                    hits.append(os.path.join(dirpath, name))
+        if not hits:
+            return None
+        return max(hits, key=lambda p: os.path.getmtime(p))
+
+    def exists(self, kind: str, bvid: str, page: Optional[int] = None) -> bool:
+        return self.probe(kind, bvid, page) is not None
+
+    def snapshot(self, bvid: str, page: Optional[int] = None) -> dict[str, Optional[str]]:
         """一次性拿到四类产物路径，便于日志与结果里展示。"""
-        return {kind: self.probe(kind, bvid) for kind in _KIND_MAP}
+        return {kind: self.probe(kind, bvid, page) for kind in _KIND_MAP}
 
 
-def infer_processing_type(probe: ArtifactProbe, bvid: str) -> str:
+def infer_processing_type(probe: ArtifactProbe, bvid: str, page: Optional[int] = None) -> str:
     """由产物反推处理类型（派生字段，不用于控制流程）。
 
     有总结 → full；有文字稿 → subtitle_only；只有媒体 → download_only；都没有 → none
     """
-    if probe.exists("summary", bvid):
+    if probe.exists("summary", bvid, page):
         return TYPE_FULL
-    if probe.exists("transcript", bvid):
+    if probe.exists("transcript", bvid, page):
         return TYPE_SUBTITLE_ONLY
-    if probe.exists("video", bvid) or probe.exists("audio", bvid):
+    if probe.exists("video", bvid, page) or probe.exists("audio", bvid, page):
         return TYPE_DOWNLOAD_ONLY
     return TYPE_NONE
 
@@ -246,17 +281,82 @@ def needs_metadata(config: dict, bvid: str) -> bool:
         conn.close()
 
 
-def has_knowledge_entry(config: dict, bvid: str) -> bool:
-    """知识库是否已有该视频的总结条目。"""
+def has_knowledge_entry(config: dict, bvid: str, page: int = 1) -> bool:
+    """知识库是否已有该视频（该 P）的总结条目。
+
+    `page` 列是 0.7.0 为分P新增的。老库/测试库没有这一列时不能直接报错，
+    否则会被当成"没有条目"→ 每次都重复入库；这里显式降级为按 bvid 判重。
+    """
     conn = _connect(config)
     if conn is None:
         return False
     try:
+        columns = _columns(conn, "knowledge_entries",
+                           f"{config.get('database_path')}::knowledge_entries")
+        where = "bvid = ? AND content_type = 'summary'"
+        params: list[Any] = [bvid]
+        if "page" in columns:
+            where += " AND COALESCE(page, 1) = ?"
+            params.append(page)
+        elif page != 1:
+            # 没有 page 列就无法区分第几 P，按"没有"处理，让入库照常发生
+            return False
         row = conn.execute(
-            "SELECT 1 FROM knowledge_entries WHERE bvid = ? AND content_type = 'summary' LIMIT 1",
-            (bvid,),
+            f"SELECT 1 FROM knowledge_entries WHERE {where} LIMIT 1", params
         ).fetchone()
         return bool(row)
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+# ==================== 多 P 的每一 P 各一行 ====================
+
+_PART_FIELDS = {
+    "cid", "title", "download_path", "audio_path", "transcript_path", "summary_path",
+    "subtitle_source", "processing_type", "status",
+}
+
+
+def ensure_part_row(config: dict, bvid: str, page: int, **fields: Any) -> bool:
+    """确保 (bvid, page) 有一行；已存在则什么都不做（不覆盖已有路径）。"""
+    if not bvid or not page:
+        return False
+    conn = _connect(config)
+    if conn is None:
+        return False
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO video_parts (bvid, page, cid, title) VALUES (?, ?, ?, ?)",
+            (bvid, int(page), fields.get("cid") or None, fields.get("title") or None),
+        )
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def update_part(config: dict, bvid: str, page: int, **fields: Any) -> bool:
+    """更新某一 P 的字段（表里没有的列自动跳过）。"""
+    wanted = [(k, v) for k, v in fields.items() if k in _PART_FIELDS and v is not None]
+    if not wanted:
+        return False
+    conn = _connect(config)
+    if conn is None:
+        return False
+    try:
+        sets = ", ".join(f"{k} = ?" for k, _ in wanted)
+        values = [v for _, v in wanted] + [bvid, int(page)]
+        conn.execute(
+            f"UPDATE video_parts SET {sets}, updated_at = CURRENT_TIMESTAMP"
+            f" WHERE bvid = ? AND page = ?",
+            values,
+        )
+        conn.commit()
+        return True
     except sqlite3.Error:
         return False
     finally:

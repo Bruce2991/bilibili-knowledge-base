@@ -53,7 +53,6 @@ python scripts/run.py --init-config
 | `BILIKB_FFMPEG_PATH` | `ffmpeg_path` |
 | `BILIKB_YT_DLP_PATH` | `yt_dlp_path` |
 | `BILIKB_NODE_PATH` | `node_path` |
-| `BILIKB_CP_DIR` / `BILIKB_SKILLS_DIR` | `content_processor_dir` / skills 根目录 |
 
 完整对照表见 [MIGRATION.md](MIGRATION.md#五环境变量对照表)。
 另有无前缀别名：`OPENAI_API_KEY`、`MINIMAX_API_KEY`、`DEEPSEEK_API_KEY`、`MOONSHOT_API_KEY`。
@@ -93,11 +92,14 @@ python scripts/run.py --init-config
 |------|------|------------|
 | `ffmpeg_path` | FFmpeg 可执行文件绝对路径 | 依次探测：PATH → 平台常见安装位置 → 兄弟 skill 的 ffmpeg-static |
 | `yt_dlp_path` | yt-dlp 路径 | 探测 PATH；找不到时回退 `python -m yt_dlp` |
-| `node_path` | Node.js 路径（`--subtitle-only` 用） | 探测 PATH；找不到时返回 `node_not_found` |
-| `content_processor_dir` | bilibili-content-processor 的 scripts 目录 | 探测兄弟 skill；也可用 `BILIKB_CP_DIR` / `BILIKB_SKILLS_DIR` |
+| `node_path` | Node.js 路径（仅下载 fallback 需要；取字幕已改为进程内调用，不再经 node） | 探测 PATH |
 
+> **字幕引擎不再需要配置路径**：`bilibili-content-processor` 已整包并入本 skill 的 `engine/`，
+> 走进程内调用。旧的 `content_processor_dir` / `BILIKB_CP_DIR` / `BILIKB_SKILLS_DIR`
+> 已在 0.7.0 移除，写进配置也会被忽略。
+>
 > 探测不到时的表现：ffmpeg 缺失会被 `--doctor` 标记为**阻断问题**；
-> yt-dlp / node / CP 缺失只影响 fallback 下载和字幕通道，标记为**警告**。
+> yt-dlp / node 缺失只影响 fallback 下载，标记为**警告**。
 
 ---
 

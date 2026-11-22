@@ -172,11 +172,15 @@ class BilibiliAPI:
             uid=int(payload.get("mid", 0)),
         )
 
-    async def get_video_info(self, bvid: str) -> VideoInfo:
+    async def get_video_info(self, bvid: str, page: int = 1) -> VideoInfo:
         """获取视频元信息。
 
         API: GET /x/web-interface/view?bvid=xxx
         响应: {"code": 0, "data": {"bvid": "...", "title": "...", "owner": {...}, ...}}
+
+        `page`（KB 合并版新增）：多 P 视频取第几 P。B 站详情接口的顶层
+        `cid`/`duration` 永远是第 1 P，真正每 P 的 cid 在 `pages[]` 里。
+        字幕是按 cid 取的，所以不分 P 就永远只能拿到 P1 的字幕。
         """
         url = f"{VIEW_URL}?bvid={bvid}"
         data = await self._request_with_retry(url)
@@ -197,19 +201,38 @@ class BilibiliAPI:
         owner = payload.get("owner") or {}
         tag_raw = payload.get("tag", "")
         tag = ",".join(tag_raw) if isinstance(tag_raw, list) else str(tag_raw or "")
+
+        # 多 P：按 page 取该 P 的 cid / 时长 / 分集标题；越界视为不存在，
+        # 不能悄悄回落到 P1（那会让上层以为 P3 抓到了，实际抓到的是 P1 的字幕）。
+        cid = int(payload.get("cid", 0))
+        duration = int(payload.get("duration", 0))
+        part_title = ""
+        pages = payload.get("pages") or []
+        if page and page > 1:
+            if page > len(pages):
+                raise VideoNotFoundError(
+                    f"分P不存在: {bvid} P{page}（该视频共 {len(pages)} P）"
+                )
+            chunk = pages[page - 1] or {}
+            cid = int(chunk.get("cid") or cid)
+            duration = int(chunk.get("duration") or duration)
+            part_title = str(chunk.get("part") or "")
+
         return VideoInfo(
             bvid=payload["bvid"],
             aid=int(payload.get("aid", 0)),
             title=payload.get("title", ""),
             author=owner.get("name", ""),
             mid=int(owner.get("mid", 0)),
-            duration=int(payload.get("duration", 0)),
+            duration=duration,
             pubdate=int(payload.get("pubdate", 0)),
-            cid=int(payload.get("cid", 0)),
+            cid=cid,
             desc=payload.get("desc", ""),
             tag=tag,
             tname=payload.get("tname", ""),
             cover=payload.get("pic", ""),
+            page=page or 1,
+            part_title=part_title,
         )
 
     async def get_subtitle_tracks(

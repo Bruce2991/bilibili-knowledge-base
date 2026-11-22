@@ -39,7 +39,7 @@ grep -rn "sk-" --include="*.json" --include="*.py" . | grep -v config.json
 | 3 | 硬编码 `C:\Users\<user>\.qclaw\skills\...`、路径写死某产品的 skill 根 | 删除，改为**相对 skill 目录自动探测兄弟 skill**（与具体产品无关） |
 | 4 | FFmpeg 只探测 Windows Winget 路径，macOS/Linux 完全没覆盖 | 新增 `find_executable()`：配置项 → 环境变量 → PATH → 平台常见目录 → 兄弟 skill 的 ffmpeg-static |
 | 5 | yt-dlp 找不到就放弃 | 新增回退 `python -m yt_dlp`（pip 装在 venv 里时 `which` 常常找不到，但模块一定能导入） |
-| 6 | 硬编码调用 `node`，依赖另一 skill 的绝对路径 | 新增 `resolve_node_cmd()` + `resolve_content_processor_dir()` 自动探测；失败时返回明确 `error_type` 与修复指引 |
+| 6 | 硬编码调用 `node`，依赖另一 skill 的绝对路径 | 新增 `resolve_node_cmd()` 自动探测；字幕改为进程内调用（`bilibili-content-processor` 已并入 `engine/`），不再依赖任何兄弟 skill |
 | 7 | 中文输出在 Windows 控制台/cron 下因 GBK 编码抛 `UnicodeEncodeError` 静默失败 | 启动时强制 stdout/stderr 为 UTF-8（`errors=replace`） |
 | 8 | **`config.json` 不存在时 `file_config` 未定义 → NameError** | 修复：默认值完整声明 + 配置文件搜索失败时安全降级 |
 | 9 | 无日志，cron 场景无法排错 | 新增日志双写：`<data_root>/logs/YYYY-MM-DD.log`（`--no-log-file` 可关） |
@@ -161,9 +161,6 @@ python scripts/run.py BV1xx411c7mD --download-only --dry-run
 | `BILIKB_KNOWLEDGE_BASE_DIR` | `knowledge_base_dir` | 路径 |
 | `BILIKB_DATABASE_PATH` | `database_path` | 路径 |
 | `BILIKB_COOKIES_FILE` | `cookies_file` | 路径 |
-| `BILIKB_CONTENT_PROCESSOR_DIR` | `content_processor_dir` | 路径 |
-| `BILIKB_SKILLS_DIR` | — | skills 根目录（用于探测兄弟 skill） |
-| `BILIKB_CP_DIR` | — | 同 `content_processor_dir` |
 | `BILIKB_FFMPEG_PATH` | `ffmpeg_path` | 路径 |
 | `BILIKB_YT_DLP_PATH` | `yt_dlp_path` | 路径 |
 | `BILIKB_NODE_PATH` | `node_path` | 路径 |
@@ -210,8 +207,9 @@ A：必需项。Windows `winget install Gyan.FFmpeg`；macOS `brew install ffmpe
 **Q：`--doctor` 报 whisper / torch 缺失，但我只想下载视频**
 A：可以忽略。只有走「语音转写」全流程才需要。需要时再 `pip install -r requirements-ml.txt`。
 
-**Q：提示未找到 bilibili-content-processor**
-A：只影响 `--subtitle-only`。把该 skill 放到与本 skill 同一父目录（自动探测），或设 `BILIKB_CP_DIR` / `BILIKB_SKILLS_DIR`。
+**Q：还需要另外安装 bilibili-content-processor 吗？**
+A：不需要。该 skill 已整包并入本 skill 的 `engine/`，取字幕走进程内调用，
+`--mode subtitle` 直接可用；也没有任何需要配置的路径项。
 
 **Q：Cookies 提示已过期**
 A：`SESSDATA` 通常 1 个月过期，`--doctor` 会显示剩余天数。重新从浏览器导出覆盖即可。
@@ -231,6 +229,50 @@ A：留空 `llm_api_key`，改用环境变量 `BILIKB_LLM_API_KEY`。`--doctor` 
   - `data_root` 默认值从「当前工作目录」改为「用户数据目录」。若你原先依赖 CWD 行为，请在 `config.json` 显式指定 `data_root`。
   - `main()` 现在返回退出码并且 `__main__` 使用 `sys.exit()`。cron 中可直接用退出码判断成败。
 - **向后兼容**：所有原有命令行参数与 `config.json` 字段均保持不变，旧配置文件可直接继续使用。
+
+---
+
+## 九、从 0.6.x 升级到 0.7.x
+
+这一版有两条会影响你**磁盘上已有文件**的改动，都做了兼容处理，升级不会重下任何东西。
+
+### 9.1 文件名变了
+
+产物从 `{BV}_raw.md` 变成 `{标题前20字}_{BV}_raw.md`（视频/音频/文字稿/总结四类都一样），
+多 P 视频的产物从 `P2.mp4` 变成 `{标题前20字}_{BV}_P2.mp4`。
+
+探测规则**同时认新旧两种名字**，所以升级后老文件照样算"已存在"，不会重下、不会重转写。
+如果想把老文件也统一成新名字（纯粹为了可读性），跑一次迁移：
+
+```bash
+python scripts/migrate_part_titles.py --data-root /你的/数据目录 --dry-run   # 先看会改什么
+python scripts/migrate_part_titles.py --data-root /你的/数据目录             # 真改
+```
+
+脚本会：改名前自动备份数据库 → 把 `P{n}.*` 改名成新形式 → 更新数据库里的路径列
+→ 顺手补上分P 标题与 `cid`。目标文件已存在时跳过，用户自己改过的名字不碰。
+**不跑也不影响使用**，老名字会一直能被识别。
+
+### 9.2 产物多了一层目录
+
+开启 `file_layout.organize_by_creator`（默认开）后，产物会多一层博主目录：
+
+```
+downloads/某UP主/标题前20字_BV.mp4
+downloads/某UP主/标题前20字_BV/标题前20字_BV_P2.mp4   # 多P
+```
+
+探测是递归扫描的，老的平铺文件照样能找到。不想要这一层就在配置里关掉：
+
+```yaml
+file_layout:
+  organize_by_creator: false
+```
+
+### 9.3 数据库自动升级
+
+首次运行会自动建 `video_parts` 表、给 `knowledge_entries` 加 `page` 列，
+老数据原样保留。`video_parts` 是新增的，没有历史数据要迁。
 
 ---
 

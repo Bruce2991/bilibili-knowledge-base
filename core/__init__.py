@@ -2,6 +2,7 @@
 
 模块分工：
 - `engine_bridge` —— 与内嵌字幕引擎（engine/）的唯一边界：构造引擎配置、调用、结果映射
+- `paths`         —— 产物目录与文件名的唯一真源（`{标题20字}_{BV}`、博主层、多P汇总层）
 - `store`         —— 产物探测与处理类型反推（不碰网络、不碰业务）
 - `pipeline`      —— 五步流水线：字幕 → 媒体 → 转写 → 总结 → 入库
 
@@ -20,7 +21,8 @@ from .pipeline import (
     TaskSpec,
     normalize_mode,
 )
-from .store import ArtifactProbe, infer_processing_type, render_filename
+from .paths import TITLE_LIMIT, artifact_path, render_filename, safe_title
+from .store import ArtifactProbe, infer_processing_type
 
 __all__ = [
     "MODE_STEPS",
@@ -32,5 +34,8 @@ __all__ = [
     "normalize_mode",
     "ArtifactProbe",
     "infer_processing_type",
+    "TITLE_LIMIT",
+    "artifact_path",
     "render_filename",
+    "safe_title",
 ]

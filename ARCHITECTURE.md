@@ -146,7 +146,7 @@ flowchart TD
 
     CFG --> P11{"逐个处理 args.input"}
     P11 -->|"--download-only"| D1["download_video<br/>标记 download_only"]
-    P11 -->|"--subtitle-only"| D2["call_content_processor<br/>标记 subtitle_only · source=cp"]
+    P11 -->|"--mode subtitle"| D2["Pipeline 步骤1-3<br/>内置引擎取字幕 · source=cp"]
     P11 -->|"默认"| D3["process_input<br/>走完整流程"]
 
     D1 --> R["汇总 results"]
@@ -563,7 +563,7 @@ flowchart LR
 | 检查与处理分离 | `check_creator_updates` vs `process_queue` | 高频发现新视频不被重活阻塞 | 需要两张表协同 |
 | 幂等 + 状态反推 | 4 个 `_exists` + `processing_type` 反推 | 中断后可安全续跑，脏数据自愈 | 每次要先查库 |
 | 三档处理模式 | `process_mode` 字段 | 成本可控，可"囤料后精选" | 状态机变复杂 |
-| CP 优先 / Whisper 兜底 | `call_content_processor` | 字幕成本降两个数量级 | 依赖外部 skill |
+| 官方字幕优先 / Whisper 兜底 | `core.engine_bridge.fetch_subtitle`（内置 `engine/`） | 字幕成本降两个数量级 | 需随 skill 一起分发 `engine/` |
 | 发现双逻辑主备 | `get_creator_videos`(主 WBI) / `_get_creator_videos_direct`(备直连) | 主逻辑被 WAF 拦 412 时仍能发现新视频 | 失败时多一次直连请求 |
 | 三层下载防御 | 412 退避 / requests 重试 / yt-dlp | 对抗 B 站限流 | 最坏情况耗时变长 |
 | 队列指数退避 | `RETRY_DELAYS = 30/60/300` | 瞬时故障自愈 | 重试会让队列回潮 |

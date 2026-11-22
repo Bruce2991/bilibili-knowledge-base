@@ -307,8 +307,12 @@ def _assert_no_running_loop() -> None:
     )
 
 
-def fetch_subtitle(bvid: str, kb_cfg: dict, save_dir: str) -> SubtitleOutcome:
-    """调用引擎取字幕。永不抛异常，失败信息全部走 `error_code`。"""
+def fetch_subtitle(bvid: str, kb_cfg: dict, save_dir: str, page: int = 1) -> SubtitleOutcome:
+    """调用引擎取字幕。永不抛异常，失败信息全部走 `error_code`。
+
+    `page`（0.7.0）：多 P 视频取第几 P。字幕是按 cid 取的，B 站详情接口顶层
+    cid 永远是 P1，所以不分 P 就永远只能拿到第 1 P 的字幕。
+    """
     try:
         bp = load_engine()
     except Exception as exc:  # 引擎缺失属部署问题，仍以结果形式返回
@@ -340,18 +344,18 @@ def fetch_subtitle(bvid: str, kb_cfg: dict, save_dir: str) -> SubtitleOutcome:
                 )
             # 用户已明确允许：丢掉 Cookie 用游客身份继续，并如实标注
             cfg = build_engine_config(kb_cfg, save_dir, force_guest=True)
-            outcome = _invoke(bp, bvid, cfg, kb_cfg)
+            outcome = _invoke(bp, bvid, cfg, kb_cfg, page)
             outcome.message = (outcome.message + "（已按你的确认改用游客身份）").strip()
             return outcome
 
-    outcome = _invoke(bp, bvid, cfg, kb_cfg)
+    outcome = _invoke(bp, bvid, cfg, kb_cfg, page)
 
     # Cookie 失效时**不偷偷降级**：默认直接交给流水线停下问用户。
     # 只有在用户明确允许（--allow-guest / subtitle.allow_guest=true）时，
     # 才用游客身份重试一次——游客通常拿不到 AI 字幕，结果如实回报。
     if outcome.needs_user and _subtitle_cfg(kb_cfg).get("allow_guest"):
         guest_cfg = build_engine_config(kb_cfg, save_dir, force_guest=True)
-        retry = _invoke(bp, bvid, guest_cfg, kb_cfg)
+        retry = _invoke(bp, bvid, guest_cfg, kb_cfg, page)
         if retry.success or not retry.needs_user:
             retry.message = (retry.message + "（已按你的确认改用游客身份重试）").strip()
             return retry
@@ -359,10 +363,10 @@ def fetch_subtitle(bvid: str, kb_cfg: dict, save_dir: str) -> SubtitleOutcome:
     return outcome
 
 
-def _invoke(bp: Any, bvid: str, cfg: Any, kb_cfg: dict) -> SubtitleOutcome:
+def _invoke(bp: Any, bvid: str, cfg: Any, kb_cfg: dict, page: int = 1) -> SubtitleOutcome:
     """执行一次引擎调用并把结果映射为 SubtitleOutcome（不抛异常）。"""
     try:
-        res = bp.process_video_sync(bvid, cfg, processed_store=None)
+        res = bp.process_video_sync(bvid, cfg, page=page, processed_store=None)
     except Exception as exc:
         return SubtitleOutcome(
             success=False,

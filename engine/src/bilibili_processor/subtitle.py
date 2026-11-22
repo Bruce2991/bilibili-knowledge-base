@@ -616,6 +616,7 @@ async def _process_video_async(
     bvid: str,
     config: BilibiliProcessorConfig,
     *,
+    page: int = 1,
     require_confirmation: bool = False,
     on_progress: ProgressCallback | None = None,
     processed_store: ProcessedStore | None = None,
@@ -654,7 +655,7 @@ async def _process_video_async(
 
         # 2. 获取视频信息
         try:
-            video_info = await api.get_video_info(bvid)
+            video_info = await api.get_video_info(bvid, page=page)
         except APIError as e:
             return ProcessResult(success=False, bvid=bvid, error=str(e), attempts=0)
 
@@ -857,6 +858,7 @@ async def process_video(
     bvid_or_url: str,
     config: BilibiliProcessorConfig,
     *,
+    page: int = 1,
     on_progress: ProgressCallback | None = None,
     processed_store: ProcessedStore | None = None,
 ) -> ProcessResult:
@@ -876,7 +878,7 @@ async def process_video(
         return ProcessResult(success=False, bvid="", error=f"无法解析 BV 号: {bvid_or_url}")
 
     return await _process_video_async(
-        bvid, config,
+        bvid, config, page=page,
         on_progress=on_progress,
         processed_store=processed_store,
     )
@@ -886,10 +888,16 @@ def process_video_sync(
     bvid_or_url: str,
     config: BilibiliProcessorConfig,
     *,
+    page: int = 1,
     processed_store: ProcessedStore | None = None,
 ) -> ProcessResult:
-    """同步处理单个视频（CLI 友好）。"""
-    return asyncio.run(process_video(bvid_or_url, config, processed_store=processed_store))
+    """同步处理单个视频（CLI 友好）。
+
+    `page`（KB 合并版新增）：多 P 视频取第几 P 的字幕，默认 1。
+    """
+    return asyncio.run(
+        process_video(bvid_or_url, config, page=page, processed_store=processed_store)
+    )
 
 
 # BV 号：固定 12 位（BV + 10 位字母数字），大小写敏感。

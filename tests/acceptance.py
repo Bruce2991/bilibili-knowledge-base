@@ -138,6 +138,48 @@ def case_data_root_autocreate() -> None:
          "目录不存在时也能正常初始化" if proc.returncode == 0 else proc.stderr[-120:])
 
 
+def files_under(root: str, sub: str) -> list:
+    """递归列出某个分类目录下的文件。
+
+    0.7.0 起产物可能落在博主子目录里，只 listdir 顶层会把「某UP主」这个
+    目录当成产物，用例就变成了假通过。
+    """
+    base = os.path.join(root, sub)
+    out = []
+    for dirpath, _dirnames, filenames in os.walk(base):
+        for name in filenames:
+            out.append(os.path.join(dirpath, name))
+    return out
+
+
+def has_title_prefix(path: str, bvid: str) -> bool:
+    """文件名是否真的带了标题（而不是只有 BV 号）。
+
+    需求原文：「目前输出内容有的只显示 BVID，无法确认是哪个视频」。
+    所以这里不能只断言文件存在，还要断言 BV 号前面有东西。
+    """
+    if not path or not os.path.basename(path):
+        return False
+    head = os.path.basename(path).split(bvid)[0]
+    return len(head.rstrip("_")) > 0
+
+
+def transcript_of(root: str, bvid: str) -> str:
+    """按产物命名规则找文字稿。
+
+    0.7.0 起文件名是 `{标题前20字}_{bvid}_raw.md`，不能再硬编码 `{bvid}_raw.md`——
+    否则用例会把「产物已生成」误判成「没有文字稿」。
+    """
+    directory = os.path.join(root, "transcripts")
+    if not os.path.isdir(directory):
+        return ""
+    for dirpath, _dirnames, filenames in os.walk(directory):
+        for name in filenames:
+            if name.endswith(f"{bvid}_raw.md"):
+                return os.path.join(dirpath, name)
+    return ""
+
+
 def case_modes(bvid: str) -> str:
     """只取字幕 / 只下视频 / 音频流，并顺带验幂等。返回字幕用例的临时根目录。"""
     section("三种处理方式")
@@ -145,7 +187,9 @@ def case_modes(bvid: str) -> str:
     root = new_root()
     data, proc = call_json(root, "--mode", "subtitle", bvid)
     r = (data or {}).get("results", [{}])[0]
-    tx = os.path.join(root, "transcripts", f"{bvid}_raw.md")
+    tx = transcript_of(root, bvid)
+    has_tx = bool(tx) and os.path.isfile(tx)
+    titled = has_title_prefix(tx, bvid)
     summary_dir = os.path.join(root, "summaries")
     no_summary = not (os.path.isdir(summary_dir) and os.listdir(summary_dir))
     src = None
@@ -153,9 +197,10 @@ def case_modes(bvid: str) -> str:
         src = db(root).execute("SELECT subtitle_source FROM videos WHERE bvid=?", (bvid,)).fetchone()
     except Exception:
         pass
-    mark("M1", "只取字幕", r.get("status") == "success" and os.path.isfile(tx) and no_summary,
-         f"文字稿={'有' if os.path.isfile(tx) else '无'} 总结={'无' if no_summary else '有'} "
-         f"来源={src[0] if src else '?'}")
+    mark("M1", "只取字幕", r.get("status") == "success" and has_tx and titled and no_summary,
+         f"文字稿={'有' if has_tx else '无'}"
+         f"{'' if titled else '(文件名无标题)'} "
+         f"总结={'无' if no_summary else '有'} 来源={src[0] if src else '?'}")
 
     time.sleep(GAP)
     data, _ = call_json(root, "--mode", "subtitle", bvid)
@@ -166,22 +211,28 @@ def case_modes(bvid: str) -> str:
     new_root_video = new_root()
     data, _ = call_json(new_root_video, "--mode", "video", bvid)
     r = (data or {}).get("results", [{}])[0]
-    files = os.listdir(os.path.join(new_root_video, "downloads")) if os.path.isdir(
-        os.path.join(new_root_video, "downloads")) else []
+    all_files = files_under(new_root_video, "downloads")
+    # 只算成品：ffmpeg 合不出来时会退化成"返回临时文件"，那种情况必须判失败，
+    # 否则用例看着是绿的、实际拿到的是个没合并的裸视频流。
+    real = [p for p in all_files if "_temp." not in os.path.basename(p)]
     try:
         row = db(new_root_video).execute(
             "SELECT processing_type, audio_path, transcript_path FROM videos WHERE bvid=?", (bvid,)).fetchone()
     except Exception:
         row = None
-    mark("M3", "只下视频", r.get("status") == "success" and files and row and row[0] == "download_only"
-         and not row[1] and not row[2], f"文件={len(files)} 类型={row[0] if row else '?'}")
+    mark("M3", "只下视频",
+         r.get("status") == "success" and len(real) == 1 and bvid in os.path.basename(real[0])
+         and row and row[0] == "download_only" and not row[1] and not row[2],
+         f"成品={len(real)} 残留临时文件={len(all_files) - len(real)} "
+         f"类型={row[0] if row else '?'}")
 
     root_audio = new_root()
     data, _ = call_json(root_audio, "--mode", "video", "--stream-type", "audio", bvid)
     r = (data or {}).get("results", [{}])[0]
-    auds = os.listdir(os.path.join(root_audio, "audio")) if os.path.isdir(
-        os.path.join(root_audio, "audio")) else []
-    mark("M4", "只下音频流", r.get("status") == "success" and auds, f"音频={len(auds)} 个")
+    auds = files_under(root_audio, "audio")
+    named = [p for p in auds if bvid in os.path.basename(p)]
+    mark("M4", "只下音频流", r.get("status") == "success" and len(named) == 1,
+         f"音频={len(named)} 个{named[0].split(os.sep)[-1] if named else ''}")
 
     return root
 
@@ -192,9 +243,8 @@ def case_incremental(subtitle_root: str, bvid: str) -> None:
 
     root = new_root()
     call(root, "--mode", "video", bvid)
-    vfiles = os.listdir(os.path.join(root, "downloads")) if os.path.isdir(
-        os.path.join(root, "downloads")) else []
-    vpath = os.path.join(root, "downloads", vfiles[0]) if vfiles else ""
+    vfiles = files_under(root, "downloads")
+    vpath = vfiles[0] if vfiles else ""
     before = os.path.getmtime(vpath) if vpath else 0
     time.sleep(GAP)
     data, _ = call_json(root, "--mode", "subtitle", bvid)
@@ -205,11 +255,11 @@ def case_incremental(subtitle_root: str, bvid: str) -> None:
 
     root2 = new_root()
     call(root2, "--mode", "subtitle", bvid)
-    txp = os.path.join(root2, "transcripts", f"{bvid}_raw.md")
+    txp = transcript_of(root2, bvid)
     t_before = os.path.getmtime(txp) if os.path.isfile(txp) else 0
     data, _ = call_json(root2, "--mode", "video", bvid)
     r = (data or {}).get("results", [{}])[0]
-    kept = os.path.isfile(txp) and os.path.getmtime(txp) == t_before
+    kept = bool(txp) and os.path.isfile(txp) and os.path.getmtime(txp) == t_before
     mark("I2", "先字幕后视频（不覆盖字幕）", r.get("status") == "success" and kept,
          f"字幕保留={kept}")
 

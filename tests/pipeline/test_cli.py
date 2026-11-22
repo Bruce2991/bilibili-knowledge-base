@@ -70,6 +70,44 @@ def test_help_is_grouped():
         assert group in text
 
 
+# ==================== 订阅下界参数 ====================
+
+
+def test_since_and_after_bvid_parse():
+    args = parse(["--check-updates", "--since", "2026-11-01", "--after-bvid", BVID])
+    assert args.since == "2026-11-01"
+    assert args.after_bvid == BVID
+
+
+def test_lower_bound_defaults_to_none():
+    args = parse(["--check-updates"])
+    assert args.since is None
+    assert args.after_bvid is None
+
+
+def test_check_updates_reports_bad_lower_bound_as_error(tmp_path, capsys):
+    """下界参数写错必须当成错误返回，不能变成「没有发现新视频」。"""
+    cfg = _config(tmp_path)
+
+    class BadKB:
+        def __init__(self, config):
+            self.config = config
+
+        def check_creator_updates(self, **kwargs):  # noqa: ANN003
+            raise ValueError("--since 格式不对: 2026/11/01；应形如 2026-11-01")
+
+    args = argparse.Namespace(uid=[], check_mode="recent", check_limit=0,
+                              check_hours=24, since="2026/11/01", after_bvid=None,
+                              as_json=True)
+    out = bkb._Output(args, sys.stdout, io.StringIO())
+    code = bkb.cmd_check_updates(cfg, BadKB(cfg), args, out)
+    captured = capsys.readouterr().out
+
+    assert code == 1
+    assert '"status": "error"' in captured
+    assert "--since" in captured
+
+
 # ==================== 保留视频判定 ====================
 
 
@@ -107,13 +145,17 @@ class StubKB:
     def __init__(self, config):
         self.config = config
         self._last_pipeline_result = None
+        self._last_pipeline_results = []
         self.seen_mode = None
+        self.seen_pages = "unset"
 
     def parse_bilibili_url(self, url):  # noqa: ANN001
         return "video", BVID
 
-    def process_single_video(self, bvid, keep_video=None, stream_type="video", process_mode=None):
+    def process_single_video(self, bvid, keep_video=None, stream_type="video",
+                             process_mode=None, pages=None):
         self.seen_mode = process_mode
+        self.seen_pages = pages
         return True
 
 
@@ -178,6 +220,25 @@ def test_process_json_contract_has_stable_keys(tmp_path, capsys, mode):
     assert result["mode"] == mode
     assert kb.seen_mode == mode
     assert code == 0 and payload["status"] == "success"
+
+
+def test_process_contract_carries_title(tmp_path, capsys):
+    """契约里必须有标题：只有 BV 号时 agent 拿到结果也不知道处理的是哪个视频。"""
+    cfg = _config(tmp_path)
+    kb = StubKB(cfg)
+    kb._last_pipeline_result = _result_with_title("很短的标题")
+    args = _process_args(mode="full", as_json=True)
+    out = bkb._Output(args, sys.stdout, io.StringIO())
+
+    bkb.cmd_process(cfg, kb, args, out)
+    result = _extract_envelope(capsys.readouterr().out)["results"][0]
+    assert result["title"] == "很短的标题"
+
+
+def _result_with_title(title):
+    from core.pipeline import TaskResult
+
+    return TaskResult(bvid=BVID, mode="full", ok=True, title=title)
 
 
 def _extract_envelope(text: str):

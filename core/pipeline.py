@@ -29,12 +29,14 @@ from .engine_bridge import (
     SubtitleOutcome,
     fetch_subtitle as _default_fetch,
 )
+from .paths import artifact_path, part_path
 from .store import (
     ArtifactProbe,
+    ensure_part_row,
     has_knowledge_entry,
     infer_processing_type,
     needs_metadata,
-    render_filename,
+    update_part,
     update_video,
 )
 
@@ -129,6 +131,9 @@ class TaskSpec:
     stream_type: str = "video"          # video | audio（仅决定媒体步骤取什么）
     keep_video: Optional[bool] = None
     output_root: Optional[str] = None
+    # 多 P：None = 不分 P（单 P 视频，落库进 videos）；
+    # 1..N = 该视频的第几 P（每 P 一行 video_parts，产物收进同一个汇总文件夹）
+    page: Optional[int] = None
 
     @classmethod
     def from_legacy(cls, bvid: str, process_mode: Optional[str] = None, **kwargs: Any) -> "TaskSpec":
@@ -152,6 +157,9 @@ class TaskResult:
     bvid: str
     mode: str
     ok: bool
+    title: str = ""
+    part_title: str = ""      # 分P 自己的标题（P3 讲什么）；单 P 视频为空
+    page: Optional[int] = None
     steps: list[StepRecord] = field(default_factory=list)
     processing_type: str = "none"
     subtitle_source: str = "none"
@@ -178,7 +186,16 @@ class TaskResult:
             flag = f" [需要你决定: {self.error_code}]"
         elif self.requires_review:
             flag = " [字幕待人工确认]"
-        return f"{self.bvid} mode={self.mode} ok={self.ok} type={self.processing_type}{flag} | {parts}"
+        # 标题在前、BV 在后：只看日志也要能认出是哪个视频，
+        # 而不能是一串需要复制出去查的 BV 号。
+        name = f"{self.title} {self.bvid}" if self.title else self.bvid
+        if self.page is not None:
+            name = f"{name} P{self.page}"
+            if self.part_title:
+                # 顺带打出这一 P 的标题：日志里 "P7" 本身不含信息量，
+                # 事后回看时根本想不起第 7 集讲了什么。
+                name = f"{name}({self.part_title})"
+        return f"{name} mode={self.mode} ok={self.ok} type={self.processing_type}{flag} | {parts}"
 
 
 class Pipeline:
@@ -211,8 +228,18 @@ class Pipeline:
         steps = MODE_STEPS[spec.mode]
         keep_video = spec.keep_video if spec.keep_video is not None else bool(self.cfg.get("keep_video", True))
 
-        result = TaskResult(bvid=spec.bvid, mode=spec.mode, ok=True)
+        page = spec.page
+        result = TaskResult(bvid=spec.bvid, mode=spec.mode, ok=True, page=page)
         self._ensure_row(spec.bvid)
+        if page is not None:
+            # 建行时就把「这是哪一 P」记下来：只写 P 序号的话，
+            # 事后看数据库完全无法分辨 P3 是哪一集，只能再联网查一次。
+            meta = self._part_meta(spec.bvid, page)
+            ensure_part_row(self.cfg, spec.bvid, page, **meta)
+            if meta:
+                update_part(self.cfg, spec.bvid, page, **meta)
+            if meta.get("title"):
+                result.part_title = str(meta["title"])
 
         transcript: Optional[str] = None
         video_path: Optional[str] = None
@@ -221,7 +248,7 @@ class Pipeline:
         try:
             # ---- ① 字幕 ----
             if 1 in steps:
-                record, transcript, outcome = self._step_subtitle(spec.bvid)
+                record, transcript, outcome = self._step_subtitle(spec.bvid, page)
                 result.steps.append(record)
                 if outcome is not None:
                     result.requires_review = outcome.requires_review
@@ -239,7 +266,7 @@ class Pipeline:
             # subtitle 模式仅在缺文字稿时才下载（只为 Whisper 转写服务）
             need_transcript = 3 in steps
             if spec.mode == "full" or (transcript is None and (need_transcript or 2 in steps)):
-                record, video_path = self._step_media(spec.bvid, spec.stream_type)
+                record, video_path = self._step_media(spec.bvid, spec.stream_type, page)
                 result.steps.append(record)
                 if record.status == "failed":
                     _mark_failed(result, record, 2)
@@ -247,7 +274,7 @@ class Pipeline:
 
             # ---- ③ 转写 ----
             if need_transcript and transcript is None:
-                record, transcript = self._step_transcribe(spec.bvid, video_path)
+                record, transcript = self._step_transcribe(spec.bvid, video_path, page)
                 result.steps.append(record)
                 if record.status == "done":
                     source = "whisper"
@@ -262,7 +289,7 @@ class Pipeline:
                     result.steps.append(record)
                     _mark_failed(result, record, 4)
                     return self._finalize(result, spec, keep_video, video_path, source)
-                record, summary_path = self._step_summarize(spec.bvid, transcript)
+                record, summary_path = self._step_summarize(spec.bvid, transcript, page)
                 result.steps.append(record)
                 if record.status == "failed":
                     _mark_failed(result, record, 4)
@@ -270,7 +297,7 @@ class Pipeline:
 
                 # ---- ⑤ 入库 ----
                 if 5 in steps:
-                    record5 = self._step_index(spec.bvid, transcript, summary_path)
+                    record5 = self._step_index(spec.bvid, transcript, summary_path, page)
                     result.steps.append(record5)
 
         except NeedsUserDecision as exc:
@@ -285,14 +312,14 @@ class Pipeline:
 
     # ==================== 各步骤 ====================
 
-    def _step_subtitle(self, bvid: str) -> tuple[StepRecord, Optional[str], Optional[SubtitleOutcome]]:
-        existing = self.probe.probe("transcript", bvid)
+    def _step_subtitle(self, bvid: str, page: Optional[int] = None) -> tuple[StepRecord, Optional[str], Optional[SubtitleOutcome]]:
+        existing = self.probe.probe("transcript", bvid, page)
         if existing:
             return StepRecord(1, STEP_NAMES[1], "skipped", "已有文字稿"), existing, None
 
         save_dir = self._engine_tmp_dir(bvid)
         try:
-            outcome = self._fetch(bvid, self.cfg, save_dir)
+            outcome = self._fetch_page(bvid, save_dir, page)
         finally:
             pass
 
@@ -309,10 +336,10 @@ class Pipeline:
             )
 
         if outcome.success:
-            archived = self._archive_subtitle(bvid, outcome)
+            archived = self._archive_subtitle(bvid, outcome, page)
             shutil.rmtree(save_dir, ignore_errors=True)
             if archived:
-                self._set_subtitle_source(bvid, "cp")
+                self._set_subtitle_source(bvid, page, "cp")
                 detail = f"{outcome.subtitle_count} 条"
                 if outcome.requires_review:
                     detail += "·待人工确认"
@@ -340,58 +367,62 @@ class Pipeline:
             outcome,
         )
 
-    def _step_media(self, bvid: str, stream_type: str) -> tuple[StepRecord, Optional[str]]:
+    def _step_media(self, bvid: str, stream_type: str,
+                    page: Optional[int] = None) -> tuple[StepRecord, Optional[str]]:
         if stream_type == "audio":
-            existing = self.probe.probe("audio", bvid)
+            existing = self.probe.probe("audio", bvid, page)
             if existing:
                 return StepRecord(2, STEP_NAMES[2], "skipped", "已有音频"), None
-            path = getattr(self.kb, "download_audio_stream", lambda _b: None)(bvid)
+            path = self._call("download_audio_stream", bvid, page=page)
             if not path:
                 return StepRecord(2, STEP_NAMES[2], "failed", "音频下载失败"), None
-            update_video(self.cfg, bvid, audio_path=path)
+            self._save(bvid, page, audio_path=path)
             return StepRecord(2, STEP_NAMES[2], "done", "音频流"), None
 
-        existing = self.probe.probe("video", bvid)
+        existing = self.probe.probe("video", bvid, page)
         if existing:
             return StepRecord(2, STEP_NAMES[2], "skipped", "已有视频"), existing
-        path = getattr(self.kb, "download_video", lambda _b: None)(bvid)
+        path = self._call("download_video", bvid, page=page)
         if not path:
             return StepRecord(2, STEP_NAMES[2], "failed", "视频下载失败"), None
-        update_video(self.cfg, bvid, download_path=path)
+        self._save(bvid, page, download_path=path)
         return StepRecord(2, STEP_NAMES[2], "done", "视频"), path
 
-    def _step_transcribe(self, bvid: str, video_path: Optional[str]) -> tuple[StepRecord, Optional[str]]:
-        existing = self.probe.probe("transcript", bvid)
+    def _step_transcribe(self, bvid: str, video_path: Optional[str],
+                         page: Optional[int] = None) -> tuple[StepRecord, Optional[str]]:
+        existing = self.probe.probe("transcript", bvid, page)
         if existing:
             return StepRecord(3, STEP_NAMES[3], "skipped", "已有文字稿"), existing
 
-        audio = self.probe.probe("audio", bvid)
+        audio = self.probe.probe("audio", bvid, page)
         if not audio:
             if not video_path:
-                video_path = self.probe.probe("video", bvid)
+                video_path = self.probe.probe("video", bvid, page)
             if video_path:
-                audio = getattr(self.kb, "extract_audio", lambda *_: None)(video_path, bvid)
+                audio = self._call("extract_audio", video_path, bvid, page=page)
                 if audio:
-                    update_video(self.cfg, bvid, audio_path=audio)
+                    self._save(bvid, page, audio_path=audio)
         if not audio:
             return StepRecord(3, STEP_NAMES[3], "failed", "无可用音频"), None
 
-        path = getattr(self.kb, "transcribe_audio", lambda *_: None)(audio, bvid)
+        path = self._call("transcribe_audio", audio, bvid, page=page)
         if not path:
             return StepRecord(3, STEP_NAMES[3], "failed", "Whisper 转写失败"), None
-        update_video(self.cfg, bvid, transcript_path=path)
-        self._set_subtitle_source(bvid, "whisper")
+        self._save(bvid, page, transcript_path=path)
+        self._set_subtitle_source(bvid, page, "whisper")
         return StepRecord(3, STEP_NAMES[3], "done", "Whisper"), path
 
-    def _step_summarize(self, bvid: str, transcript: str) -> tuple[StepRecord, Optional[str]]:
-        existing = self.probe.probe("summary", bvid)
+    def _step_summarize(self, bvid: str, transcript: str,
+                        page: Optional[int] = None) -> tuple[StepRecord, Optional[str]]:
+        existing = self.probe.probe("summary", bvid, page)
         if existing:
             return StepRecord(4, STEP_NAMES[4], "skipped", "已有总结"), existing
 
-        info = self._video_info(bvid)
-        maybe = getattr(self.kb, "optimize_transcript_and_summarize", lambda *_: None)(
-            transcript, bvid, info
-        )
+        info = dict(self._video_info(bvid))
+        if page is not None:
+            # 让总结标题能区分分集（详情接口只给视频级标题）
+            info["page"] = page
+        maybe = self._call("optimize_transcript_and_summarize", transcript, bvid, info, page=page)
         if not maybe:
             # 把 LLM 那一侧的真实原因带出来：额度用尽/模型名错/网络不通 的处理办法完全不同
             reason = str(getattr(self.kb, "last_llm_error", "") or "").strip()
@@ -401,18 +432,21 @@ class Pipeline:
             return StepRecord(4, STEP_NAMES[4], "failed", f"LLM 总结失败: {reason}"), None
         summary_path = maybe[1] if isinstance(maybe, (tuple, list)) and len(maybe) > 1 else None
         if summary_path:
-            update_video(self.cfg, bvid, summary_path=summary_path)
+            self._save(bvid, page, summary_path=summary_path)
         return StepRecord(4, STEP_NAMES[4], "done", "总结"), summary_path
 
-    def _step_index(self, bvid: str, transcript: str, summary: Optional[str]) -> StepRecord:
-        if has_knowledge_entry(self.cfg, bvid):
+    def _step_index(self, bvid: str, transcript: str, summary: Optional[str],
+                    page: Optional[int] = None) -> StepRecord:
+        if has_knowledge_entry(self.cfg, bvid, page or 1):
             return StepRecord(5, STEP_NAMES[5], "skipped", "已有知识库条目")
         if not summary:
             return StepRecord(5, STEP_NAMES[5], "failed", "无总结可入库")
-        save = getattr(self.kb, "save_to_knowledge_base", None)
-        if not save:
+        if getattr(self.kb, "save_to_knowledge_base", None) is None:
             return StepRecord(5, STEP_NAMES[5], "failed", "缺少入库能力")
-        save(bvid, self._video_info(bvid), transcript, summary)
+        saved = self._call("save_to_knowledge_base", bvid, self._video_info(bvid),
+                           transcript, summary, page=page)
+        if saved is False:
+            return StepRecord(5, STEP_NAMES[5], "failed", "入库失败")
         return StepRecord(5, STEP_NAMES[5], "done", "已入库")
 
     # ==================== 收尾 ====================
@@ -425,37 +459,81 @@ class Pipeline:
         video_path: Optional[str],
         source: str,
     ) -> TaskResult:
+        page = spec.page
         # 删视频：仅在明确要求不保留、且本次确实处理过视频时
         if not keep_video and spec.stream_type == "video":
-            target = video_path or self.probe.probe("video", spec.bvid)
+            target = video_path or self.probe.probe("video", spec.bvid, page)
             if target and os.path.isfile(target):
                 try:
                     os.remove(target)
-                    update_video(self.cfg, spec.bvid, download_path="")
+                    self._save(spec.bvid, page, download_path="")
                 except OSError:
                     pass
 
-        ptype = infer_processing_type(self.probe, spec.bvid)
-        update_video(self.cfg, spec.bvid, processing_type=ptype, status="completed" if not result.needs_user else "needs_user")
+        ptype = infer_processing_type(self.probe, spec.bvid, page)
+        status = "completed" if not result.needs_user else "needs_user"
+        self._save(spec.bvid, page, status=status)
+        if page is None:
+            # 视频级汇总字段只在单 P 时写：多 P 的 processing_type 各不相同，
+            # 写进 videos 只会留下最后一 P 的状态，误导后续查询。
+            update_video(self.cfg, spec.bvid, processing_type=ptype)
+        else:
+            self._save(spec.bvid, page, processing_type=ptype)
 
         result.processing_type = ptype
         result.subtitle_source = source
+        result.title = self._display_title(spec.bvid)
         result.ok = bool(result.ok and not result.failed_steps() and not result.needs_user)
-        result.artifacts = self.probe.snapshot(spec.bvid)
+        result.artifacts = self.probe.snapshot(spec.bvid, page)
         return result
 
     # ==================== 小工具 ====================
+
+    def _save(self, bvid: str, page: Optional[int], **fields: Any) -> None:
+        """落库：单 P 写 `videos`，分P写 `video_parts`（每 P 一行）。"""
+        # 删视频时传 download_path="" 表示"清空"，update_* 会忽略 None 但接受空串
+        if page is None:
+            update_video(self.cfg, bvid, **fields)
+        else:
+            update_part(self.cfg, bvid, page, **fields)
+
+    def _call(self, name: str, *args: Any, page: Optional[int] = None) -> Any:
+        """调用 kb 上的一个能力；分P时把 page 作为关键字参数传进去。
+
+        单 P（page=None）保持旧签名不变，测试替身与外部实现只需实现单 P 版本。
+        """
+        fn = getattr(self.kb, name, None)
+        if fn is None:
+            return None
+        if page is None:
+            return fn(*args)
+        return fn(*args, page=page)
+
+    def _fetch_page(self, bvid: str, save_dir: str, page: Optional[int]) -> SubtitleOutcome:
+        """取字幕。只有 P>1 才需要把 page 透传给引擎（P1 与单 P 完全同路）。"""
+        if page is None or page <= 1:
+            return self._fetch(bvid, self.cfg, save_dir)
+        try:
+            return self._fetch(bvid, self.cfg, save_dir, page=page)
+        except TypeError:
+            # 自定义 fetch 没实现 page 参数：明确失败，别拿 P1 的字幕冒充 Pn
+            return SubtitleOutcome(
+                success=False,
+                error_code="engine_config_error",
+                message=f"当前字幕实现不支持分P(page={page})",
+            )
 
     def _engine_tmp_dir(self, bvid: str) -> str:
         base = str(self.cfg.get("transcript_dir") or tempfile.gettempdir())
         os.makedirs(base, exist_ok=True)
         return tempfile.mkdtemp(prefix=f".engine_{bvid}_", dir=base)
 
-    def _archive_subtitle(self, bvid: str, outcome: SubtitleOutcome) -> Optional[str]:
+    def _archive_subtitle(self, bvid: str, outcome: SubtitleOutcome,
+                          page: Optional[int] = None) -> Optional[str]:
         """把引擎产物按 KB 命名规则落到 transcript_dir。
 
-        引擎写的是 `{标题}.md`（可能按 UP 主分过目录），KB 需要 `{bvid}_raw.md`，
-        否则 `_transcript_exists` / ArtifactProbe 找不到，下次会重复下载。
+        引擎写的是 `{标题}.md`（可能按 UP 主分过目录），KB 需要
+        `{标题20}_{bvid}_raw.md`，否则 ArtifactProbe 找不到，下次会重复下载。
         """
         source_file = None
         for key in ("markdown", "srt", "txt"):
@@ -466,35 +544,81 @@ class Pipeline:
         if not source_file:
             return None
 
-        transcript_dir = self.cfg.get("transcript_dir")
-        if not transcript_dir:
+        title = self._display_title(bvid)
+        creator = self._video_info(bvid).get("creator_name")
+        if page is None:
+            target = artifact_path(self.cfg, "transcript", bvid, title, creator_name=creator)
+        else:
+            target = part_path(self.cfg, "transcript", bvid, title, page, creator_name=creator)
+        if not target:
             return None
-        os.makedirs(transcript_dir, exist_ok=True)
-
-        naming = self.cfg.get("file_naming") or {}
-        template = naming.get("transcript_raw") or "{bvid}_raw.md"
-        target = os.path.join(transcript_dir, render_filename(template, bvid=bvid))
+        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
 
         try:
             if os.path.abspath(source_file) != os.path.abspath(target):
                 shutil.copy2(source_file, target)
-            update_video(self.cfg, bvid, transcript_path=target)
+            self._save(bvid, page, transcript_path=target)
             return target
         except OSError:
             return None
 
     def _video_info(self, bvid: str) -> dict:
-        getter = getattr(self.kb, "get_video_info", None)
-        info = None
-        if getter:
+        """视频元数据（单次运行内缓存）。
+
+        命名规则要求每个产物文件名都带标题，一次处理里会被问好几遍
+        （归档文字稿、写总结、补元数据）。不缓存就是四五个重复的网络请求。
+        """
+        cache = getattr(self, "_info_cache", None)
+        if cache is None:
+            cache = self._info_cache = {}
+        if bvid not in cache:
+            # 优先用主脚本的 `_meta_of`（它自己带进程级缓存）：多 P 视频每个 P 都会
+            # 问一次标题，直接调 `get_video_info` 就是 N 次真实网络请求，容易触发 412。
+            getter = getattr(self.kb, "_meta_of", None) or getattr(self.kb, "get_video_info", None)
+            info = None
+            if getter:
+                try:
+                    info = getter(bvid)
+                except Exception:
+                    info = None
+            if not info:
+                info = {"bvid": bvid, "title": bvid, "uid": "unknown",
+                        "creator_name": "未知", "publish_time": None, "duration": 0}
+            cache[bvid] = info
+        return cache[bvid]
+
+    def _display_title(self, bvid: str) -> str:
+        """能用的标题；拿不到真标题时返回空串（让文件名退化成纯 BV 号）。"""
+        title = str(self._video_info(bvid).get("title") or "").strip()
+        return "" if title == bvid else title
+
+    def _part_meta(self, bvid: str, page: Optional[int]) -> dict:
+        """某一 P 的 cid 和分P标题，用于写进 `video_parts`。
+
+        没有它，分P表里这两列永远是空的：既看不出 P2 讲什么，
+        也没法在不重新解析详情接口的情况下复查 cid。取不到就返回空字典，
+        `ensure_part_row` / `update_part` 都会按"没值"跳过。
+        """
+        if not page:
+            return {}
+        info = self._video_info(bvid)
+        meta: dict = {}
+        for chunk in (info.get("pages") or []):
             try:
-                info = getter(bvid)
-            except Exception:
-                info = None
-        if not info:
-            info = {"bvid": bvid, "title": bvid, "uid": "unknown",
-                    "creator_name": "未知", "publish_time": None, "duration": 0}
-        return info
+                number = int(chunk.get("page") or 0)
+            except (TypeError, ValueError):
+                continue
+            if number != int(page):
+                continue
+            cid = str(chunk.get("cid") or "").strip()
+            # 主脚本把分P标题归一在 `title`，原始接口叫 `part`，两种都认
+            part = str(chunk.get("part") or chunk.get("title") or "").strip()
+            if cid:
+                meta["cid"] = cid
+            if part:
+                meta["title"] = part
+            break
+        return meta
 
     def _ensure_row(self, bvid: str) -> None:
         fn = getattr(self.kb, "_ensure_video_row", None)
@@ -530,40 +654,14 @@ class Pipeline:
             duration=info.get("duration") or None,
             view_count=info.get("view_count") or None,
         )
-        self._enrich_metadata(bvid)
 
-    def _enrich_metadata(self, bvid: str) -> None:
-        """补全 videos 的标题 / UP / 发布时间 / 时长。
-
-        以前只有「全流程」（走 process_input）会写这些字段，先跑 --mode subtitle
-        的视频标题就一直是 NULL —— 知识库里剩一行光秃秃的 BV 号。
-        三种方式应当产出同一份元数据，所以提到流水线统一做。
-        """
-        if not needs_metadata(self.cfg, bvid):
-            return
-        info = self._video_info(bvid)
-        title = (info.get("title") or "").strip()
-        if not title or title == bvid:
-            return  # 拿不到真标题，保持原样，别把 bvid 当标题写进去
-        publish_time = info.get("publish_time")
-        update_video(
-            self.cfg,
-            bvid,
-            title=title,
-            uid=info.get("uid") or None,
-            description=info.get("description") or None,
-            publish_time=(publish_time.isoformat()
-                          if hasattr(publish_time, "isoformat") else publish_time),
-            duration=info.get("duration") or None,
-            view_count=info.get("view_count") or None,
-        )
-
-    def _set_subtitle_source(self, bvid: str, value: str) -> None:
-        fn = getattr(self.kb, "_set_subtitle_source", None)
-        if fn:
-            try:
-                fn(bvid, value)
-                return
-            except Exception:
-                pass
-        update_video(self.cfg, bvid, subtitle_source=value)
+    def _set_subtitle_source(self, bvid: str, page: Optional[int], value: str) -> None:
+        if page is None:
+            fn = getattr(self.kb, "_set_subtitle_source", None)
+            if fn:
+                try:
+                    fn(bvid, value)
+                    return
+                except Exception:
+                    pass
+        self._save(bvid, page, subtitle_source=value)

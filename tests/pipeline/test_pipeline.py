@@ -175,7 +175,11 @@ def test_subtitle_mode_does_not_summarize(tmp_path):
     assert result.ok is True
     assert "summarize" not in kb.calls, "只取字幕不应生成总结"
     assert "index" not in kb.calls
-    assert os.path.isfile(os.path.join(cfg["transcript_dir"], f"{BVID}_raw.md"))
+    # 文字稿落在「博主名」这一层里（FakeKB 的 creator_name 是 "UP"），
+    # 所以不能再按 transcript_dir 下的平铺路径找文件，要按探测结果找。
+    found = ArtifactProbe(cfg).probe("transcript", BVID)
+    assert found and os.path.isfile(found)
+    assert "UP" in Path(found).parts, found
     assert result.subtitle_source == "cp"
 
 
@@ -353,6 +357,21 @@ def test_render_filename_matches_legacy_behaviour():
     assert render_filename("{bvid}_raw.md", bvid=BVID) == f"{BVID}_raw.md"
     assert render_filename("{safe_title}_{bvid}.md", bvid=BVID, safe_title="标题") == f"标题_{BVID}.md"
     assert render_filename("{unknown}_{bvid}.md", bvid=BVID, safe_title="标题") == f"标题_{BVID}.md"
+
+
+def test_result_carries_title_for_logs_and_payload(tmp_path):
+    """只看日志/JSON 也要能认出是哪个视频，不能是一串 BV 号。"""
+    result, _kb, _cfg = run_pipeline(tmp_path, "subtitle")
+    assert result.title == "标题"
+    assert result.summary_line().startswith("标题 " + BVID)
+
+
+def test_summary_line_omits_placeholder_title(tmp_path):
+    """拿不到真标题时不打印重复的 BV 号当前缀。"""
+    from core.pipeline import TaskResult
+
+    result = TaskResult(bvid=BVID, mode="full", ok=True)
+    assert result.summary_line().startswith(BVID + " mode=")
 
 
 def test_probe_scans_by_naming_when_db_empty(tmp_path):
