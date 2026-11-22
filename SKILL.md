@@ -563,13 +563,14 @@ DATA_ROOT/
 改完代码想确认没弄坏东西，跑这一条即可：
 
 ```bash
-python tests/smoke.py           # 全部 19 个用例
-python tests/smoke.py -v        # 同时打印每条断言
-python tests/smoke.py -k yaml   # 只跑名字含 yaml 的用例
+python -m pytest tests -q        # 全部 126 个单元测试（约 20 秒，离线可跑）
+python tests/smoke.py            # 冒烟检查（19 个用例，不需要 venv 里的 pytest）
+python tests/acceptance.py --with-llm   # 业务验收，15 个用例（约 4 分钟，需联网）
 ```
 
 - **全程隔离**：用临时目录当 `data_root` 与临时配置文件，**不会碰真实数据**
-- **离线可跑**：不需要网络；ffmpeg / whisper / bilibili_api 装了就顺带验证，没装也能通过
+- **离线可跑**：`tests/` 与 `smoke.py` 不需要网络；ffmpeg / whisper / bilibili_api 装了就顺带验证，没装也能通过
+- `acceptance.py` 会真的连 B 站，`--with-llm` 另外验总结与入库；没有 LLM key 时该用例会标 `[SKIP]` 而不是假通过
 - 退出码 0 = 全通过，1 = 有失败
 
 ## 已知限制
