@@ -17,6 +17,10 @@
   不存在的层级，ffmpeg 不会自己建目录，漏了会静默失败（临时文件留下、成品没生成）。
   这是实测踩到的真 bug，三个写盘点都补了空路径保护
 - **`video_parts` 记下分P 标题与 cid**：以前只写 P 序号，事后没人知道 P3 是哪集
+- **视频级状态会被收敛**：分P 只写 `video_parts` 时，`videos.status` 会永远停在
+  `pending`——一个 18 P 全做完的视频在库里看着像"还没处理"。现在每跑完一 P 就按
+  各 P 实际结果汇总一次（`needs_user` > 未完成 > `completed`），`processing_type`
+  也一并汇总（各 P 一致取该值，混合过记 `full`）
 
 ### 新增
 - **`scripts/migrate_part_titles.py`**：把 0.7.0 的 `P{n}.*` 老产物改成新命名，

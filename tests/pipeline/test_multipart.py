@@ -314,6 +314,26 @@ def test_summary_line_shows_part_title(tmp_path):
     assert "P2" in line and "第2集" in line, line
 
 
+def _video_status(config):
+    conn = sqlite3.connect(config["database_path"])
+    row = conn.execute("SELECT status FROM videos WHERE bvid=?", (BVID,)).fetchone()
+    conn.close()
+    return row[0]
+
+
+def test_video_status_converges_after_all_pages(tmp_path):
+    """分P 只写 video_parts 的话，videos.status 会永远停在 pending。"""
+    cfg = make_config(tmp_path)
+    pipe = Pipeline(PartKB(cfg, pages=3), fetch=ok_fetch, probe=ArtifactProbe(cfg))
+
+    pipe.run(TaskSpec(bvid=BVID, mode="subtitle", page=1))
+    assert _video_status(cfg) == "processing", "还有 P 没做完时不能算完成"
+
+    for n in (2, 3):
+        pipe.run(TaskSpec(bvid=BVID, mode="subtitle", page=n))
+    assert _video_status(cfg) == "completed"
+
+
 # ==================== 该处理哪些 P ====================
 
 

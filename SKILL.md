@@ -563,7 +563,7 @@ DATA_ROOT/
 改完代码想确认没弄坏东西，跑这一条即可：
 
 ```bash
-python -m pytest tests -q        # 全部 126 个单元测试（约 20 秒，离线可跑）
+python -m pytest tests -q        # 全部 127 个单元测试（约 20 秒，离线可跑）
 python tests/smoke.py            # 冒烟检查（19 个用例，不需要 venv 里的 pytest）
 python tests/acceptance.py --with-llm   # 业务验收，15 个用例（约 4 分钟，需联网）
 ```

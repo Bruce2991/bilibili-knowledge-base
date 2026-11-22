@@ -34,6 +34,7 @@ sys.path.insert(0, str(SKILL_ROOT))
 sys.path.insert(0, str(SKILL_ROOT / "scripts"))
 
 from core.paths import KINDS, PART_TEMPLATES, safe_title  # noqa: E402
+from core.store import sync_video_status  # noqa: E402
 
 # DB 列 ← 产物种类
 COLUMNS = {kind: meta[1] for kind, meta in KINDS.items()}
@@ -195,6 +196,11 @@ def migrate(config: dict, *, dry_run: bool = False, rename: bool = True,
                     f" WHERE bvid = ? AND page = ?",
                     (*updates.values(), bvid, page))
                 dirty = True
+
+        # 顺手把视频级状态收敛一次：老版本分P 只写 video_parts，
+        # videos.status 会一直停在 pending，全做完的视频看着像没处理。
+        if not dry_run:
+            sync_video_status(config, bvid, total=len(parts))
 
     if not dry_run and dirty:
         conn.commit()

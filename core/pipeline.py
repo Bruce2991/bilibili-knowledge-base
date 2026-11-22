@@ -36,6 +36,7 @@ from .store import (
     has_knowledge_entry,
     infer_processing_type,
     needs_metadata,
+    sync_video_status,
     update_part,
     update_video,
 )
@@ -479,6 +480,11 @@ class Pipeline:
             update_video(self.cfg, spec.bvid, processing_type=ptype)
         else:
             self._save(spec.bvid, page, processing_type=ptype)
+            # 状态要往上收敛一层，否则 videos.status 永远停在 pending：
+            # 一个 18 P 全做完的视频在库里显示"还没处理"，看统计的人会被误导。
+            # 总 P 数必须一起传，否则「只跑了 1 P」会被当成整体完成。
+            total = len(self._video_info(spec.bvid).get("pages") or [])
+            sync_video_status(self.cfg, spec.bvid, total=total or None)
 
         result.processing_type = ptype
         result.subtitle_source = source

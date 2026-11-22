@@ -362,3 +362,62 @@ def update_part(config: dict, bvid: str, page: int, **fields: Any) -> bool:
     finally:
         conn.close()
 
+
+def sync_video_status(config: dict, bvid: str, total: Optional[int] = None) -> Optional[str]:
+    """把视频级状态按各分P 的实际结果收敛一次，返回写入的状态。
+
+    分P 只写 `video_parts` 的话，`videos.status` 会永远停在 `pending`：
+    一个 18 P 全做完的视频，在库里却显示"还没处理"，统计和排查都被误导。
+    收敛规则（任一 P 还没做完，就不算完成）：
+        needs_user > 未完成 > completed
+
+    `total` 是视频的总 P 数。必须传，否则「只跑了 1 P 的视频」会因为
+    `video_parts` 里就一行、且这行是 completed，被误判成整体完成。
+    """
+    if not bvid:
+        return None
+    conn = _connect(config)
+    if conn is None:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT status, processing_type FROM video_parts WHERE bvid = ?", (bvid,)
+        ).fetchall()
+        statuses = [str(row[0] or "pending").strip().lower() for row in rows]
+        if not statuses:
+            return None
+        if "needs_user" in statuses:
+            target = "needs_user"
+        elif total and len(statuses) < int(total):
+            target = "processing"      # 还有 P 没跑过
+        elif all(s == "completed" for s in statuses):
+            target = "completed"
+        elif any(s in ("completed", "processing", "running") for s in statuses):
+            target = "processing"
+        else:
+            target = "pending"
+
+        # 顺带汇总处理类型：各 P 一致就用那个值，混合过就记 full。
+        # 留成 none 的话，按类型查库会整批漏掉多 P 视频。
+        kinds = {str(row[1] or "").strip().lower() for row in rows}
+        kinds.discard("")
+        kinds.discard("none")
+        if len(kinds) == 1:
+            ptype = kinds.pop()
+        elif kinds:
+            ptype = "full"
+        else:
+            ptype = ""
+
+        conn.execute(
+            "UPDATE videos SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE bvid = ?",
+            (target, bvid))
+        if ptype:
+            conn.execute("UPDATE videos SET processing_type = ? WHERE bvid = ?", (ptype, bvid))
+        conn.commit()
+        return target
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
