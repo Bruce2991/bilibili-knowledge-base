@@ -64,6 +64,7 @@
 - **`scripts/migrate_part_titles.py`**：把 0.7.0 的 `P{n}.*` 老产物改成新命名，
   并补全 `title` / `cid`。支持 `--dry-run`（只看会改什么）、`--no-rename`
   （只补数据库），改名前自动备份数据库，目标已存在时绝不覆盖
+  _（一次性迁移工具，已从 skill 移除；老命名仍被探测识别，不迁移也能用。见 MIGRATION.md）_
 - 日志与 JSON 里带出分P 标题：`处理结果: 标题 BV… P2(1-为什么AI智能体需要记忆)`
 - `parts[]` 每项新增 `title`
 

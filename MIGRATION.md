@@ -242,16 +242,11 @@ A：留空 `llm_api_key`，改用环境变量 `BILIKB_LLM_API_KEY`。`--doctor` 
 多 P 视频的产物从 `P2.mp4` 变成 `{标题前20字}_{BV}_P2.mp4`。
 
 探测规则**同时认新旧两种名字**，所以升级后老文件照样算"已存在"，不会重下、不会重转写。
-如果想把老文件也统一成新名字（纯粹为了可读性），跑一次迁移：
+老名字会一直能被识别，**不需要做任何迁移**；只是文件名里没有标题，不如新产物直观。
 
-```bash
-python scripts/migrate_part_titles.py --data-root /你的/数据目录 --dry-run   # 先看会改什么
-python scripts/migrate_part_titles.py --data-root /你的/数据目录             # 真改
-```
-
-脚本会：改名前自动备份数据库 → 把 `P{n}.*` 改名成新形式 → 更新数据库里的路径列
-→ 顺手补上分P 标题与 `cid`。目标文件已存在时跳过，用户自己改过的名字不碰。
-**不跑也不影响使用**，老名字会一直能被识别。
+> 当初做过一个批量改名的迁移脚本（`migrate_part_titles.py`），属于一次性工具，
+> 已从 skill 中移除。确实需要的话从 git 历史取：
+> `git show <0.7.1 之后的提交>:scripts/migrate_part_titles.py`
 
 ### 9.2 产物多了一层目录
 

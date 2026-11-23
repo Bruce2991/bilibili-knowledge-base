@@ -321,7 +321,7 @@ python scripts/run.py --init-config
   - `{ext}` - 文件扩展名（m4a/mp3 等）
 - **注意**：变量必须用大括号包裹；非变量字符会原样输出
 - **升级提示**：0.7.0 之前音频/文字稿是 `{bvid}.mp3` / `{bvid}_raw.md`（不带标题）。
-  老名字仍会被探测识别，不会重下；想统一命名见 `scripts/migrate_part_titles.py`
+  老名字仍会被探测识别，不会重下，所以不迁移也能正常用。
 
 #### `file_layout` 块
 ```json

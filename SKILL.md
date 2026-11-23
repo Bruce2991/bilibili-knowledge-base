@@ -589,13 +589,8 @@ DATA_ROOT/
 - 合集目录名取「合集名」（自动去掉 `合集·` 前缀），超过 40 字会截断，避免路径过长。
   视频文件名用的仍是**视频自己的标题**——合集里的 EP 标题（如 `S1-0 引言…`）不参与命名。
 
-- 升级前的旧文件（如 `BV1xx411c7mD_raw.md`、`P2.mp4`）**仍被识别为已存在**，不会重下一遍。
-  想统一成新命名就跑一次迁移脚本（可先 `--dry-run` 看会改哪些）：
-  ```bash
-  python scripts/migrate_part_titles.py --data-root DATA_ROOT --dry-run
-  python scripts/migrate_part_titles.py --data-root DATA_ROOT
-  ```
-  它会顺带把数据库里空着的分P 标题（`video_parts.title`）和 `cid` 补上，改名前自动备份数据库。
+- 升级前的旧文件（如 `BV1xx411c7mD_raw.md`、`P2.mp4`）**仍被识别为已存在**，不会重下一遍，
+  所以老库不迁移也能正常用，只是文件名里没有标题、不如新产物直观。
 - 多 P 视频每个 P 都是完整的五步流程：独立文字稿、独立总结、独立入库条目（`video_parts` 表）。
   分P 行里会记下这一 P 的标题（如 `1-为什么AI智能体需要记忆`），日志里也一并打出来，
   不用靠 `P7` 这种序号去回忆第 7 集讲了什么。
