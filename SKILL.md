@@ -1,7 +1,7 @@
 ---
 name: bilibili-knowledge-base
 description: 自动构建 B 站视频个人知识库。输入 B 站视频链接/BV号/博主UID，自动下载视频或音频流、Whisper 语音转文字、LLM 生成结构化总结，存入 SQLite 知识库。支持 UP 主批量爬取与订阅更新、处理队列、yt-dlp 断点续传 fallback、412 限流退避。跨平台可移植（Windows/macOS/Linux），依赖按需加载，未装 torch/whisper 时下载与查询类命令仍可用。Use when 用户需要处理 B 站视频、下载 B 站视频/字幕、整理 B 站内容为笔记或知识库、订阅 B 站 UP 主更新、把视频转成文字稿。触发条件：B 站链接、BV 号、space.bilibili.com 主页、"下载这个视频"、"整理这个视频"、"提取字幕"、"订阅这个 UP 主"、"建知识库"等。
-version: 0.7.2
+version: 0.7.3
 ---
 
 # Bilibili Knowledge Base Skill
@@ -590,12 +590,26 @@ DATA_ROOT/
   视频文件名用的仍是**视频自己的标题**——合集里的 EP 标题（如 `S1-0 引言…`）不参与命名。
 
 - 升级前的旧文件（如 `BV1xx411c7mD_raw.md`、`P2.mp4`）**仍被识别为已存在**，不会重下一遍。
-  想统一成新命名就跑一次迁移脚本（可先 `--dry-run` 看会改哪些）：
+  想统一成新命名就按顺序跑一次迁移（每个都可以先 `--dry-run` 看会改哪些，都会先备份数据库）：
+
   ```bash
+  # 1) 分P 文件改名 + 补 video_parts.title/cid（0.7.0 → 0.7.1 命名）
   python scripts/migrate_part_titles.py --data-root DATA_ROOT --dry-run
-  python scripts/migrate_part_titles.py --data-root DATA_ROOT
+
+  # 2) 产物搬进「博主/合集/多P汇总」层（老平铺目录 → 当前布局）
+  python scripts/migrate_layout.py --data-root DATA_ROOT --dry-run
+
+  # 3) 标题为空的记录从文件名反推补上（推不出的再 --from-api 问接口）
+  python scripts/backfill_titles.py --dry-run
+
+  # 4) 清根目录垃圾 / 归档重复副本 / 给纯 BV 文件名补标题
+  python scripts/cleanup_library.py --steps a,b,c --dry-run
   ```
-  它会顺带把数据库里空着的分P 标题（`video_parts.title`）和 `cid` 补上，改名前自动备份数据库。
+
+  迁移脚本的共同约定：**只归档不删除**（全进 `<data_root>/.kb-archive/<时间戳>/`
+  并写 `manifest.json`）、目标已存在绝不覆盖、改文件必同步改库里的路径列。
+  合并过多份老库、或者目录里出现 `subtitles/` `Video/` `_merge_backup_*` 这类
+  历史残留时，跑第 4 条即可。
 - 多 P 视频每个 P 都是完整的五步流程：独立文字稿、独立总结、独立入库条目（`video_parts` 表）。
   分P 行里会记下这一 P 的标题（如 `1-为什么AI智能体需要记忆`），日志里也一并打出来，
   不用靠 `P7` 这种序号去回忆第 7 集讲了什么。
@@ -605,7 +619,7 @@ DATA_ROOT/
 改完代码想确认没弄坏东西，跑这一条即可：
 
 ```bash
-python -m pytest tests -q        # 全部 169 个单元测试（约 20 秒，离线可跑）
+python -m pytest tests -q        # 全部 206 个单元测试（约 40 秒，离线可跑）
 python tests/smoke.py            # 冒烟检查（19 个用例，不需要 venv 里的 pytest）
 python tests/acceptance.py --with-llm   # 业务验收，15 个用例（约 4 分钟，需联网）
 ```
