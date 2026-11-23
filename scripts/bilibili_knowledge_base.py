@@ -894,22 +894,6 @@ def resolve_node_cmd(config: dict = None) -> Optional[List[str]]:
 ensure_on_path(find_executable("ffmpeg", env_names=(ENV_PREFIX + "FFMPEG_PATH", "FFMPEG_PATH")))
 
 # ==================== LLM 整理 ====================
-def generate_optimization_prompt(text: str, title: str = "") -> str:
-    """整理转录文本:添加标点、划分段落、修正错误,不生成总结或观点"""
-    return f"""请处理下面的B站视频转录文本,要求:
-1. 添加正确的标点符号(逗号、句号、问号、感叹号等)
-2. 合理划分段落和换行,提升可读性
-3. 修正明显的语音识别错误
-
-视频标题:{title}
-
-转录文本:
-{text}
-
-直接输出整理后的文本即可,无需添加任何额外说明或总结。"""
-
-
-
 def generate_correction_prompt(text: str) -> str:
     """修正语音识别错误:修复错别字、补全被截断的词、还原被误识的专有名词"""
     return f"""下面是一段B站视频的语音转录文本,由于语音识别(ASR)技术限制,原始转录存在较多错误。
