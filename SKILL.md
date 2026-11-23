@@ -108,8 +108,8 @@ python scripts/run.py --doctor
 - **音频流模式**：支持 `--stream-type audio` 直接下载音频流，不下载视频，节省磁盘和带宽
 - **单视频全流程**：输入视频链接/BV号，一键完成下载 → 提取音频 → 转文字 → LLM优化+总结 → 存储
 - **UP主批量处理**：输入博主UID/主页，批量爬取该博主视频
-- **合集（播放合集）批量处理**：输入合集链接（`collectiondetail?sid=xxx` / `list/<mid>?sid=xxx`）
-  一次处理整个合集；传入合集里某个 BV 时，加 `--season-all` 才扩展成整个合集
+- **合集（播放合集）批量处理**：输入合集链接（`collectiondetail?sid=xxx` / `list/<mid>?sid=xxx` /
+  `lists/<sid>`）一次处理整个合集；传入合集里某个 BV 时，加 `--season-all` 才扩展成整个合集
 - **订阅更新**：订阅博主，支持检查/处理分离，支持 cron 定时触发
 - **订阅按合集补齐**：发现的新视频属于某个合集时，自动把该合集里还没处理过的视频一起入队
   （`fill_season: false` 可关）

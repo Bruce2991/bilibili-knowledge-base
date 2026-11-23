@@ -129,6 +129,10 @@ def test_season_dir_name_is_truncated():
      "season", "8719249"),
     ("https://www.bilibili.com/medialist/play/312249633"
      "?business=space_collection&business_id=8719249", "season", "8719249"),
+    # 新版「合集和列表」页：sid 在路径里，没有 query（实测 8407167 是真实 season_id）
+    ("https://space.bilibili.com/28321599/lists/8407167", "season", "8407167"),
+    ("https://space.bilibili.com/28321599/lists/8407167?spm_id_from=333.999",
+     "season", "8407167"),
     ("https://www.bilibili.com/video/BV1xx411c7mD", "video", "BV1xx411c7mD"),
     ("BV1xx411c7mD", "video", "BV1xx411c7mD"),
     ("https://space.bilibili.com/312249633", "creator", "312249633"),

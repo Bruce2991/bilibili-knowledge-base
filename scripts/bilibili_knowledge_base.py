@@ -1261,6 +1261,12 @@ class BilibiliKnowledgeBase:
         business_id = (query.get("business_id") or [""])[0].strip()
         if business_id.isdigit() and "space_collection" in (parsed.query or ""):
             return "season", business_id
+        # ④ space.bilibili.com/<mid>/lists/<sid>
+        #    新版"合集和列表"页把 sid 放在路径里，没有 query。这类 id 就是
+        #    season_id（实测 8407167 → 合集「loop engineering」），走同一套接口。
+        lists_match = re.search(r"/lists/(\d+)", parsed.path)
+        if lists_match:
+            return "season", lists_match.group(1)
 
         # 视频链接
         if "/video/" in parsed.path:
