@@ -36,6 +36,8 @@ from .store import (
     has_knowledge_entry,
     infer_processing_type,
     needs_metadata,
+    needs_season_metadata,
+    season_dir_for,
     sync_video_status,
     update_part,
     update_video,
@@ -552,10 +554,15 @@ class Pipeline:
 
         title = self._display_title(bvid)
         creator = self._video_info(bvid).get("creator_name")
+        # 合集层必须在这里也算上：字幕归档是 core 自己拼路径的，
+        # 不传 season 就会落进博主目录、和下载/总结分家（实测踩过）。
+        season = season_dir_for(self.cfg, bvid) or None
         if page is None:
-            target = artifact_path(self.cfg, "transcript", bvid, title, creator_name=creator)
+            target = artifact_path(self.cfg, "transcript", bvid, title,
+                                   creator_name=creator, season=season)
         else:
-            target = part_path(self.cfg, "transcript", bvid, title, page, creator_name=creator)
+            target = part_path(self.cfg, "transcript", bvid, title, page,
+                               creator_name=creator, season=season)
         if not target:
             return None
         os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
@@ -636,15 +643,30 @@ class Pipeline:
         self._enrich_metadata(bvid)
 
     def _enrich_metadata(self, bvid: str) -> None:
-        """补全 videos 的标题 / UP / 发布时间 / 时长。
+        """补全 videos 的标题 / UP / 发布时间 / 时长 / 合集归属。
 
         以前只有「全流程」（走 process_input）会写这些字段，先跑 --mode subtitle
         的视频标题就一直是 NULL —— 知识库里剩一行光秃秃的 BV 号。
         三种方式应当产出同一份元数据，所以提到流水线统一做。
         """
-        if not needs_metadata(self.cfg, bvid):
+        want_meta = needs_metadata(self.cfg, bvid)
+        want_season = needs_season_metadata(self.cfg, bvid)
+        if not (want_meta or want_season):
             return
         info = self._video_info(bvid)
+
+        if want_season:
+            # 没有合集时写空串而不是跳过：空串代表「查过了，确实没有」，
+            # 否则每次运行都会为同一个视频再问一次接口。
+            season = info.get("season") or {}
+            update_video(
+                self.cfg, bvid,
+                season_id=str(season.get("season_id") or ""),
+                season_title=str(season.get("title") or ""),
+            )
+
+        if not want_meta:
+            return
         title = (info.get("title") or "").strip()
         if not title or title == bvid:
             return  # 拿不到真标题，保持原样，别把 bvid 当标题写进去

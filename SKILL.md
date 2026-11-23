@@ -1,7 +1,7 @@
 ---
 name: bilibili-knowledge-base
 description: 自动构建 B 站视频个人知识库。输入 B 站视频链接/BV号/博主UID，自动下载视频或音频流、Whisper 语音转文字、LLM 生成结构化总结，存入 SQLite 知识库。支持 UP 主批量爬取与订阅更新、处理队列、yt-dlp 断点续传 fallback、412 限流退避。跨平台可移植（Windows/macOS/Linux），依赖按需加载，未装 torch/whisper 时下载与查询类命令仍可用。Use when 用户需要处理 B 站视频、下载 B 站视频/字幕、整理 B 站内容为笔记或知识库、订阅 B 站 UP 主更新、把视频转成文字稿。触发条件：B 站链接、BV 号、space.bilibili.com 主页、"下载这个视频"、"整理这个视频"、"提取字幕"、"订阅这个 UP 主"、"建知识库"等。
-version: 0.7.1
+version: 0.7.2
 ---
 
 # Bilibili Knowledge Base Skill
@@ -108,7 +108,11 @@ python scripts/run.py --doctor
 - **音频流模式**：支持 `--stream-type audio` 直接下载音频流，不下载视频，节省磁盘和带宽
 - **单视频全流程**：输入视频链接/BV号，一键完成下载 → 提取音频 → 转文字 → LLM优化+总结 → 存储
 - **UP主批量处理**：输入博主UID/主页，批量爬取该博主视频
+- **合集（播放合集）批量处理**：输入合集链接（`collectiondetail?sid=xxx` / `list/<mid>?sid=xxx`）
+  一次处理整个合集；传入合集里某个 BV 时，加 `--season-all` 才扩展成整个合集
 - **订阅更新**：订阅博主，支持检查/处理分离，支持 cron 定时触发
+- **订阅按合集补齐**：发现的新视频属于某个合集时，自动把该合集里还没处理过的视频一起入队
+  （`fill_season: false` 可关）
 - **处理队列**：发现新视频自动入队，队列处理支持 one-shot / drain 两种模式
 - **超时预估**：根据视频时长估算 Whisper 处理时间，设置合理的超时保护
 - **B站限流保护**：412 限流自动重试（指数退避），避免单次失败中断流程
@@ -161,8 +165,10 @@ python scripts/run.py --doctor
 python scripts/run.py <输入...> [选项]
 
 参数:
-  input               B 站视频URL/BV号、博主UID或主页URL（支持多个，队列逐个处理）
-  --limit N           爬取视频数量限制（仅对博主有效，默认 20）
+  input               B 站视频URL/BV号、博主UID或主页URL、合集链接（支持多个，队列逐个处理）
+  --limit N           数量上限：博主=最多爬多少个（默认 20）；合集=最多处理前几个（默认全部）
+  --season-all         输入的 BV 属于某个合集时，顺带把整个合集都处理一遍
+                       （默认只处理这一个；直接传合集链接则总是整包处理）
   --check-updates      检查所有订阅博主的更新（新视频自动入队，不直接处理）
   --subscribe          订阅博主（仅对博主输入有效）
   --update-frequency SEC  订阅更新频率（秒），默认 86400 = 1天
@@ -218,6 +224,9 @@ python scripts/run.py <输入...> [选项]
 
 | 方式 | 命令 | 说明 |
 |------|------|------|
+| 处理整个合集 | `python scripts/run.py "https://space.bilibili.com/UID/channel/collectiondetail?sid=SID"` | 按合集顺序逐个处理 |
+| 从 BV 扩展到合集 | `python scripts/run.py <BV号> --season-all` | 该 BV 属于合集时才扩展，否则按单视频处理 |
+| 只处理合集中前 N 个 | 加 `--limit N` | 顺着合集排序，不是按发布时间 |
 | 手动订阅博主 | `--subscribe` | 添加博主到订阅列表 |
 | 手动检查全量博主 | `--check-updates` | 快速发现新视频入队列 |
 | 手动检查指定博主 | `--check-updates --uid 123456 --uid 789012` | 只检查指定博主 |
@@ -240,6 +249,15 @@ python scripts/run.py https://www.bilibili.com/video/BV1xx411c7mD https://www.bi
 
 # 只获取字幕（走内置字幕引擎，已有字幕时自动跳过）
 python scripts/run.py BV1xx411c7mD --mode subtitle
+
+# 处理整个合集（链接里的 sid 就是合集号）
+python scripts/run.py "https://space.bilibili.com/312249633/channel/collectiondetail?sid=8719249" --mode subtitle
+
+# 从合集里的某个视频出发，扩展成整个合集
+python scripts/run.py BV1TDGT6vEqC --season-all
+
+# 合集里只处理前 5 个（顺着 UP 排的顺序）
+python scripts/run.py "https://www.bilibili.com/list/312249633?sid=8719249" --limit 5
 
 # 订阅博主，每天检查更新
 python scripts/run.py https://space.bilibili.com/123456 --subscribe --update-frequency 86400
@@ -477,6 +495,8 @@ process_input(BV号)
 | `subtitle_source` | TEXT | 字幕来源：<br>`none`（无字幕）<br>`cp`（内置字幕引擎抓到的官方/AI 字幕）<br>`whisper`（Whisper 音频识别）<br>`manual`（手动导入）|
 | `process_mode` | TEXT | 队列任务的处理模式：<br>`download_only` / `subtitle_only` / `full`（默认 `full`）|
 | `output_root` | TEXT | 该任务的输出根目录，`NULL` 时使用全局 `data_root` |
+| `season_id` | TEXT | 所属合集号。`NULL` = 还没查过；空串 = 查过、该视频不属于任何合集（两者必须能区分，否则每次运行都要多问一次接口）|
+| `season_title` | TEXT | 合集名（已去掉 `合集·` 前缀）。产物目录的合集层就是它；离线也能算路径 |
 
 ### 处理类型状态机（仅用于展示，不控制流程）
 
@@ -529,6 +549,19 @@ JSON 输出里对应的字段：
 
 `requires_review=true` 表示字幕**已采用**但关键词匹配度低，需要你复核文字稿质量，不要跳过。
 
+**合集**的结果是一份合集级汇总（每个视频仍带自己的 bvid 与状态）：
+
+```json
+{"input_type": "season", "season_id": "8719249", "title": "【从零开始的 AI 学习】",
+ "total": 29, "processed": 3, "success_count": 2, "failed_count": 1, "status": "partial",
+ "videos": [{"bvid": "BV1TDGT6vEqC", "title": "【Re:从零开始的AI学习】AI 这三年发生了什么？",
+             "status": "success", "processing_type": "subtitle_only"},
+            {"bvid": "BV1xx411c7mD", "status": "failed", "error_code": "subtitle_error"}]}
+```
+
+`status` 三态：`success`（全部成功）/ `partial`（成功一部分）/ `failed`（一个都没成）。
+`skipped` 只在遇 Cookie 失效这类全局问题时出现，表示剩余视频被主动跳过。
+
 ## 输出目录结构
 
 **所有产物文件名 = 标题前 20 字 + BV 号**，光看文件名就能认出是哪个视频。
@@ -538,6 +571,10 @@ DATA_ROOT/
 ├── downloads/          # 视频
 │   └── 某UP主/         # 按博主分层（file_layout.organize_by_creator，默认开）
 │       ├── 标题前20字_BV1xx411c7mD.mp4            # 单P 视频
+│       ├── 【合集名】/                             # 属于合集时多一层（organize_by_season，默认开）
+│       │   ├── 标题前20字_BV2xx411c8mE.mp4        # 合集里的单P 视频
+│       │   └── 标题前20字_BV3xx411c9mF/           # 合集里的多P 视频：还是自己一个文件夹
+│       │       └── 标题前20字_BV3xx411c9mF_P2.mp4
 │       └── 标题前20字_BV1xx411c7mD/               # 多P 视频：一个视频一个文件夹
 │           ├── 标题前20字_BV1xx411c7mD_P1.mp4
 │           └── 标题前20字_BV1xx411c7mD_P2.mp4
@@ -546,6 +583,11 @@ DATA_ROOT/
 ├── summaries/          # 总结：标题前20字_BV.md / …_P2.md
 └── bilibili_kb.db      # SQLite 数据库（视频/分P/知识条目/队列，唯一真源）
 ```
+
+- 层次顺序固定 `博主 / 合集 / 多P汇总`。三层的开关都是一刀切的：订阅、单视频、合集，
+  同一个视频永远落在同一个目录里，不会因为触发方式不同而两处各存一份。
+- 合集目录名取「合集名」（自动去掉 `合集·` 前缀），超过 40 字会截断，避免路径过长。
+  视频文件名用的仍是**视频自己的标题**——合集里的 EP 标题（如 `S1-0 引言…`）不参与命名。
 
 - 升级前的旧文件（如 `BV1xx411c7mD_raw.md`、`P2.mp4`）**仍被识别为已存在**，不会重下一遍。
   想统一成新命名就跑一次迁移脚本（可先 `--dry-run` 看会改哪些）：
@@ -563,7 +605,7 @@ DATA_ROOT/
 改完代码想确认没弄坏东西，跑这一条即可：
 
 ```bash
-python -m pytest tests -q        # 全部 127 个单元测试（约 20 秒，离线可跑）
+python -m pytest tests -q        # 全部 169 个单元测试（约 20 秒，离线可跑）
 python tests/smoke.py            # 冒烟检查（19 个用例，不需要 venv 里的 pytest）
 python tests/acceptance.py --with-llm   # 业务验收，15 个用例（约 4 分钟，需联网）
 ```

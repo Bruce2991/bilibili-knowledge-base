@@ -9,7 +9,7 @@ import json
 import time
 import sqlite3
 from datetime import datetime, timedelta
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from typing import List, Dict, Optional, Tuple, Any
 from concurrent.futures import ThreadPoolExecutor
 import threading
@@ -25,8 +25,9 @@ from core.paths import (  # noqa: E402 —— 依赖上面的 sys.path 设置
     DEFAULT_TEMPLATES,
     artifact_path,
     part_path,
+    season_dir_name,
 )
-from core.store import ArtifactProbe  # noqa: E402 —— 依赖上面的 sys.path 设置
+from core.store import ArtifactProbe, season_dir_for  # noqa: E402 —— 依赖上面的 sys.path 设置
 
 # NOTE(迁移兼容性): whisper / torch / requests / bilibili_api 均改为"按需延迟导入"。
 # 这样在未安装 torch(约 800MB) 的目标机上,--queue-status / --download-only /
@@ -396,6 +397,47 @@ def _norm_pages(raw) -> List[Dict]:
     return out
 
 
+def _strip_season_prefix(name: str) -> str:
+    """去掉合集名的展示前缀（`合集·` / `系列·` / `合集：` 等）。
+
+    同一个合集在两个接口里名字不一致：`seasons_series_list` 返回
+    `合集·【从零开始的 AI 学习】`，`ugc_season.title` 返回 `【从零开始的 AI 学习】`。
+    两种来源都会进目录名，不统一就会出现「同一个合集两个文件夹」。
+    """
+    text = str(name or "").strip()
+    for prefix in ("合集·", "合集:", "合集：", "系列·", "系列:", "系列：",
+                   "合集 ", "系列 "):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+            break
+    return text
+
+
+def _norm_season(raw) -> Optional[Dict]:
+    """把详情的 `ugc_season` 归一成 {season_id, title, mid, section}；没有合集返回 None。
+
+    注意：`sections[].episodes[].title` 是**合集内**的标题（形如 `S1-0 引言…`），
+    和视频自己的标题不是一回事。目录名只用合集名，视频文件名用视频自己的标题。
+    """
+    if not isinstance(raw, dict):
+        return None
+    season_id = str(raw.get("id") or "").strip()
+    if not season_id:
+        return None
+    title = _strip_season_prefix(raw.get("title") or "")
+    sections = raw.get("sections") or []
+    section_title = ""
+    if sections and isinstance(sections[0], dict):
+        section_title = str(sections[0].get("title") or "").strip()
+    return {
+        "season_id": season_id,
+        "title": title,
+        "mid": str(raw.get("mid") or "").strip(),
+        "section": section_title,
+        "ep_count": int(raw.get("ep_count") or 0),
+    }
+
+
 def _parse_pages(text: str) -> Optional[List[int]]:
     """解析 `--pages`：支持 `1,3` 与 `2-4`，返回排好序的 P 序号列表。"""
     if not text:
@@ -506,7 +548,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "file_naming": {},
     # 目录布局：
     #   organize_by_creator —— 产物是否按博主名再分一层（downloads/博主/…）
-    "file_layout": {"organize_by_creator": True},
+    "file_layout": {"organize_by_creator": True, "organize_by_season": True},
+    # 订阅发现新视频属于某个合集时，是否把该合集里还没处理过的视频一起补进来
+    "fill_season": True,
 }
 
 # 环境变量覆盖表: BILIKB_<NAME> -> (配置键, 类型)
@@ -944,6 +988,7 @@ class BilibiliKnowledgeBase:
         self._whisper_model = None  # 延迟加载
         self._credential = None      # B站凭证
         self._last_pipeline_result = None  # 最近一次流水线结果（供 CLI 输出 error_code/steps）
+        self._last_season_result = None    # 最近一次合集处理汇总（供 season 级 JSON）
         self.last_llm_error = ""     # 最近一次 LLM 失败原因（额度/鉴权/网络），供步骤详情展示
         # 先建目录再建库：否则 --data-root 指到新路径时 sqlite 会打不开文件
         for dir_path in [
@@ -1071,6 +1116,8 @@ class BilibiliKnowledgeBase:
             status TEXT DEFAULT 'pending',
             processing_type TEXT DEFAULT 'none',
             subtitle_source TEXT DEFAULT 'none',
+            season_id TEXT,
+            season_title TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (uid) REFERENCES creators (uid)
@@ -1176,6 +1223,15 @@ class BilibiliKnowledgeBase:
             if "page" not in entry_cols:
                 conn.execute("ALTER TABLE knowledge_entries ADD COLUMN page INTEGER DEFAULT 1")
 
+            # 4.1 合集（0.7.2）：记下视频所属合集。
+            # season_id 为 NULL 表示「还没查过」，空串表示「查过，没有合集」——
+            # 两者必须能区分，否则每次运行都要为同一个视频再问一次接口。
+            video_cols = {r[1] for r in conn.execute("PRAGMA table_info(videos)")}
+            if "season_id" not in video_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN season_id TEXT")
+            if "season_title" not in video_cols:
+                conn.execute("ALTER TABLE videos ADD COLUMN season_title TEXT")
+
             # 5. 老库可能还没建 video_parts（CREATE TABLE IF NOT EXISTS 已覆盖新库）
             conn.execute('''
             CREATE TABLE IF NOT EXISTS video_parts (
@@ -1207,6 +1263,20 @@ class BilibiliKnowledgeBase:
             url = response.url
 
         parsed = urlparse(url)
+        query = parse_qs(parsed.query or "")
+
+        # 合集（播放合集）：三种入口都认
+        #   ① space.bilibili.com/<mid>/channel/collectiondetail?sid=<sid>
+        #   ② bilibili.com/list/<mid>?sid=<sid>           （新版播放页）
+        #   ③ medialist/play/<mid>?business=space_collection&business_id=<sid>
+        sid = (query.get("sid") or [""])[0].strip()
+        if sid.isdigit() and ("collectiondetail" in parsed.path
+                              or parsed.path.startswith("/list/")
+                              or "medialist" in parsed.path):
+            return "season", sid
+        business_id = (query.get("business_id") or [""])[0].strip()
+        if business_id.isdigit() and "space_collection" in (parsed.query or ""):
+            return "season", business_id
 
         # 视频链接
         if "/video/" in parsed.path:
@@ -1597,10 +1667,31 @@ class BilibiliKnowledgeBase:
         """
         if page:
             return part_path(self.config, kind, bvid, title, page, ext=ext,
-                             creator_name=creator_name or None)
+                             creator_name=creator_name or None,
+                             season=self._season_of(bvid) or None)
         return artifact_path(self.config, kind, bvid, title, ext=ext,
                              creator_name=creator_name or None,
+                             season=self._season_of(bvid) or None,
                              template_key=template_key, publish_date=publish_date)
+
+    def _season_of(self, bvid: str) -> str:
+        """该视频所属合集的目录名；没有合集返回空串。
+
+        离线优先：库里有 `season_title` 就直接用（省一次接口，也让断网重跑
+        仍然落在同一个目录里）；库里没有才回去问 `_meta_of`（它自己有进程内缓存）。
+        结果按 bvid 缓存，因为一次处理里每个产物都要问一次。
+        """
+        cache = getattr(self, "_season_name_cache", None)
+        if cache is None:
+            cache = self._season_name_cache = {}
+        if bvid in cache:
+            return cache[bvid]
+        name = season_dir_for(self.config, bvid)
+        if not name:
+            season = (self._meta_of(bvid) or {}).get("season") or {}
+            name = season_dir_name(_strip_season_prefix(season.get("title") or ""))
+        cache[bvid] = name
+        return name
 
     def _cid_for(self, info: Dict, page: int = None) -> Optional[str]:
         """取第 page P 的 cid；page 为空/1 时沿用详情接口的顶层 cid（即 P1）。"""
@@ -2335,7 +2426,78 @@ class BilibiliKnowledgeBase:
         self._last_pipeline_result = results[-1] if results else None
         return bool(results) and all(r.ok for r in results)
 
+    def process_season(self, season_id: str, keep_video: bool = None,
+                       stream_type: str = "video", process_mode: str = None,
+                       pages: List[int] = None, limit: int = 0) -> bool:
+        """处理一整个合集：按合集里的顺序逐个走五步流水线。
 
+        为什么不做成"一个新入口"：合集里的每个视频就是一个普通视频，
+        分P、探测、幂等、错误码全都不该有第二套实现。这里只负责
+        「列出合集 → 挨个调 process_single_video → 汇总」。
+
+        `limit>0` 时只处理前 N 个（顺着 UP 在合集里的排序，不是按发布时间倒序）。
+        结果写进 `_last_season_result`，供 CLI 组装 season 级 JSON。
+        """
+        info = self.get_season_info(season_id)
+        videos = self.get_season_videos(season_id, limit=limit)
+        if not videos:
+            print(f"合集 {season_id} 没有取到视频（合集为空，或接口被限流）")
+            self._last_season_result = {
+                "season_id": str(season_id), "title": (info or {}).get("title", ""),
+                "total": 0, "processed": 0, "success": 0, "failed": 0, "videos": [],
+            }
+            return False
+
+        name = (info or {}).get("title") or ""
+        total = (info or {}).get("total") or len(videos)
+        print(f"合集「{name}」共 {total} 个视频，本次处理 {len(videos)} 个"
+              + (f"（--limit {limit}）" if limit else ""))
+
+        records: List[Dict] = []
+        success = failed = skipped = 0
+        for index, video in enumerate(videos, 1):
+            bvid = video["bvid"]
+            print(f"\n--- 合集 {index}/{len(videos)}: {video.get('title') or bvid} ({bvid}) ---")
+            ok = self.process_single_video(
+                bvid, keep_video=keep_video, stream_type=stream_type,
+                process_mode=process_mode, pages=pages)
+            res = getattr(self, "_last_pipeline_result", None)
+            record = {
+                "bvid": bvid,
+                "title": getattr(res, "title", "") or video.get("title") or "",
+                "status": "success" if ok else "failed",
+                "processing_type": getattr(res, "processing_type", "none"),
+            }
+            if res is not None and getattr(res, "error_code", ""):
+                record["error_code"] = res.error_code
+            records.append(record)
+            if ok:
+                success += 1
+            else:
+                failed += 1
+
+            # Cookie 失效/限流：后面每个视频都会得到同样结果，不必再打 N 次接口
+            if res is not None and getattr(res, "needs_user", False):
+                print(f"  [!] 需要你决定（{res.error_code}），合集剩余 "
+                      f"{len(videos) - index} 个视频已跳过")
+                skipped = len(videos) - index
+                break
+            if index < len(videos):
+                time.sleep(self.config.get("download_delay", 1))
+
+        self._last_season_result = {
+            "season_id": str(season_id),
+            "title": name,
+            "total": int(total or len(videos)),
+            "processed": len(records),
+            "success": success,
+            "failed": failed,
+            "skipped": skipped,
+            "videos": records,
+        }
+        print(f"\n合集处理完成: 成功 {success}/{len(records)}"
+              + (f"，跳过 {skipped}" if skipped else ""))
+        return failed == 0 and skipped == 0
 
 
     def get_video_info(self, bvid: str) -> Optional[Dict]:
@@ -2371,6 +2533,8 @@ class BilibiliKnowledgeBase:
                     "share_count": info["stat"]["share"],
                     "cid": str(info.get("cid", "")),
                     "pages": _norm_pages(info.get("pages")),
+                    # 合集：有就带上，目录分层与订阅补合集都靠它，不再额外打一次接口
+                    "season": _norm_season(info.get("ugc_season")),
                 }
         except Exception:
             pass  # 落到 fallback
@@ -2399,11 +2563,121 @@ class BilibiliKnowledgeBase:
                     "share_count": stat.get("share", 0),
                     "cid": str(info.get("cid", "")),
                     "pages": _norm_pages(info.get("pages")),
+                    "season": _norm_season(info.get("ugc_season")),
                 }
         except Exception as e:
             print(f"获取视频信息失败(已尝试 web-interface + bilibili_api): {e}")
 
         return None
+
+    def get_season_info(self, season_id: str) -> Optional[Dict]:
+        """合集元信息：{season_id, title, total, mid}。
+
+        只取第 1 页（`page_size=1`）：这里要的是 `meta` 里的名字和总数，
+        没必要顺带把 29 条视频也拉一遍。
+        """
+        sid = str(season_id or "").strip()
+        if not sid:
+            return None
+        data = self._season_list_page(sid, page_num=1, page_size=1)
+        if not data:
+            return None
+        meta = data.get("meta") or {}
+        return {
+            "season_id": sid,
+            "title": _strip_season_prefix(meta.get("name") or ""),
+            "total": int(meta.get("total") or 0),
+            "mid": str(meta.get("mid") or ""),
+        }
+
+    def _season_list_page(self, season_id: str, page_num: int = 1,
+                          page_size: int = 30) -> Optional[Dict]:
+        """拉合集视频列表的一页。
+
+        接口是 `x/polymer/web-space/seasons_archives_list`，**mid 可以省略**
+        （实测只给 season_id 也能返回），所以合集链接里没有 mid 时不必先反查作者。
+        """
+        url = ("https://api.bilibili.com/x/polymer/web-space/seasons_archives_list"
+               f"?season_id={season_id}&page_num={page_num}&page_size={page_size}")
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Referer": f"https://space.bilibili.com/{season_id}/channel/collectiondetail"
+                       f"?sid={season_id}",
+        }
+        try:
+            response = _http_get(url, headers=headers, timeout=20)
+            data = response.json()
+        except Exception as exc:
+            print(f"获取合集 {season_id} 视频列表失败: {exc}")
+            return None
+        if data.get("code") != 0:
+            print(f"获取合集 {season_id} 视频列表失败: "
+                  f"code={data.get('code')} {data.get('message')}")
+            return None
+        return data.get("data") or None
+
+    def get_season_videos(self, season_id: str, limit: int = 0) -> List[Dict]:
+        """合集里的全部视频（按发布顺序），结构对齐 `get_creator_videos` 的条目。
+
+        limit: 0=不限；>0 只要前 N 个（顺着合集顺序，也就是 UP 排的顺序）。
+        列表项里**没有** `uid`/`creator_name`，由调用方按需补——
+        合集列表的语义是「一组视频」，不是「某个博主的最新视频」。
+        """
+        sid = str(season_id or "").strip()
+        if not sid:
+            return []
+        cache = getattr(self, "_season_videos_cache", None)
+        if cache is None:
+            cache = self._season_videos_cache = {}
+        key = (sid, int(limit or 0))
+        if key in cache:
+            return list(cache[key])
+
+        out: List[Dict] = []
+        seen = set()
+        page_num, page_size = 1, 30
+        total = None
+        while True:
+            data = self._season_list_page(sid, page_num, page_size)
+            if not data:
+                break
+            if total is None:
+                try:
+                    total = int((data.get("meta") or {}).get("total") or 0)
+                except (TypeError, ValueError):
+                    total = 0
+            archives = data.get("archives") or []
+            for item in archives:
+                bvid = str(item.get("bvid") or "").strip()
+                if not bvid or bvid in seen:
+                    continue
+                seen.add(bvid)
+                pubdate = item.get("pubdate") or item.get("ctime") or 0
+                stat = item.get("stat") or {}
+                out.append({
+                    "bvid": bvid,
+                    "title": str(item.get("title") or "").strip(),
+                    "description": "",
+                    "publish_time": (datetime.fromtimestamp(pubdate) if pubdate else None),
+                    "duration": int(item.get("duration") or 0),
+                    "view_count": int(stat.get("view") or 0),
+                })
+                if limit and len(out) >= limit:
+                    break
+            if limit and len(out) >= limit:
+                break
+            if not archives:
+                break
+            if total is not None and len(out) >= total:
+                break
+            page_num += 1
+            if page_num > 200:      # 兜底：接口异常时别无限翻页
+                break
+            time.sleep(self.config.get("check_creator_interval", 2))
+
+        cache[key] = list(out)
+        return out
 
     def add_creator_subscription(self, uid: str, update_frequency: int = None,
                                  creator_info: Dict = None, mode: str = None) -> bool:
@@ -2700,12 +2974,20 @@ class BilibiliKnowledgeBase:
                     new_videos = new_videos[:check_limit]
 
                 print(f"发现 {len(new_videos)} 个新视频")
+                # 合集补齐：新视频属于某个合集时，把合集里还没处理过的视频一起入队。
+                # 用户明确要「发现合集就整包补齐」，所以这是默认行为。
+                fill: List[Dict] = []
+                if self.config.get("fill_season", True):
+                    fill = self._season_fill_candidates(new_videos, uid)
                 updated_creators.append({
-                    "uid": uid, "name": name, "new_videos": new_videos
+                    "uid": uid, "name": name, "new_videos": new_videos,
+                    "season_filled": fill,
                 })
                 if enqueue:
                     # 沿用该博主的订阅方式：首次订阅时确定，后续不显式改动就保持不变
                     for video in new_videos:
+                        self.enqueue_video(video["bvid"], uid, mode=creator_mode)
+                    for video in fill:
                         self.enqueue_video(video["bvid"], uid, mode=creator_mode)
 
             # 更新时间戳
@@ -2719,6 +3001,51 @@ class BilibiliKnowledgeBase:
 
         self._last_check_errors = errors
         return updated_creators
+
+    def _season_fill_candidates(self, videos: List[Dict], uid: str = None) -> List[Dict]:
+        """新视频属于合集时，返回该合集里「还没入队/没处理过」的其它视频。
+
+        只补合集、不碰别的：这里不判断时间窗口、不推进增量水位线——
+        补齐的是历史视频，用发布时间去卡它只会让合集永远补不齐。
+
+        跳过的两类：本次已发现的新视频（避免重复入队）、
+        `processing_jobs` 里有任何记录的视频（跑过、跑挂了、跑一半都在里面，
+        一律不重复入队；要重跑用 --retry-failed 或直接指定 BV）。
+        """
+        season_of: Dict[str, str] = {}
+        for video in videos:
+            bvid = video.get("bvid")
+            if not bvid:
+                continue
+            season = (self._meta_of(bvid) or {}).get("season") or {}
+            sid = str(season.get("season_id") or "").strip()
+            if sid and sid not in season_of:
+                season_of[sid] = str(season.get("title") or sid)
+        if not season_of:
+            return []
+
+        known = {v.get("bvid") for v in videos if v.get("bvid")}
+        conn = sqlite3.connect(self.config["database_path"])
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT bvid FROM processing_jobs")
+            known.update(row[0] for row in cursor.fetchall() if row[0])
+        finally:
+            conn.close()
+
+        extra: List[Dict] = []
+        for sid, name in season_of.items():
+            members = self.get_season_videos(sid)
+            todo = [m for m in members if m.get("bvid") and m["bvid"] not in known]
+            print(f"  合集「{name}」共 {len(members)} 个视频，"
+                  f"需补齐 {len(todo)} 个（其余已入队或已处理）")
+            for item in todo:
+                if item["bvid"] in known:
+                    continue
+                known.add(item["bvid"])
+                extra.append({**item, "uid": uid or "", "season_id": sid,
+                              "season_title": name})
+        return extra
 
     def _resolve_lower_bound(self, since: str = None, after_bvid: str = None):
         """把 --since / --after-bvid 解析成一个时间下界，返回 (datetime|None, 是否含该时刻)。
@@ -3115,6 +3442,14 @@ class BilibiliKnowledgeBase:
             result["total_videos"] = total_count
             result["success_count"] = success_count
             result["message"] = f"博主视频处理完成,成功 {success_count}/{total_count} 个"
+
+        elif input_type == "season":
+            success = self.process_season(content, keep_video=keep_video,
+                                          stream_type=stream_type)
+            result["season"] = self._last_season_result
+            result["success"] = success
+            result["message"] = ("合集处理完成"
+                                 if success else "合集部分视频处理失败")
 
         return result
 
@@ -3737,8 +4072,12 @@ def build_parser():
                       help="处理完成后输出总结内容(用于IM返回)")
     mode.add_argument("--pages", metavar="1,3-5",
                       help="只处理指定分P(如 1,3 或 2-4)；默认整个视频的所有P")
-    mode.add_argument("--limit", type=int, default=20,
-                      help="爬取视频数量限制(仅对博主有效,默认 20)")
+    mode.add_argument("--season-all", action="store_true", dest="season_all",
+                      help="输入的 BV 属于某个合集时，顺带把整个合集都处理一遍"
+                           "(默认只处理这一个视频；直接传合集链接则总是整包处理)")
+    mode.add_argument("--limit", type=int, default=None,
+                      help="数量上限：博主=最多爬多少个(默认 20)；合集=最多处理前几个"
+                           "(默认全部)。不给就按各自默认，避免一边的默认值误伤另一边")
 
     subscribe = parser.add_argument_group("订阅")
     subscribe.add_argument("--subscribe", action="store_true", help="订阅博主(仅对博主输入有效)")
@@ -3951,8 +4290,10 @@ def cmd_check_updates(config, kb, args, out) -> int:
     if updates:
         print("\n发现更新的博主:")
         for creator in updates:
+            filled = len(creator.get("season_filled") or [])
+            tail = f"，合集补齐 {filled} 个" if filled else ""
             print(f"- {creator['name']} (UID: {creator['uid']}): "
-                  f"{len(creator['new_videos'])} 个新视频,已入队")
+                  f"{len(creator['new_videos'])} 个新视频{tail},已入队")
     elif errors:
         print(f"\n未发现新视频,但 {len(errors)} 位博主本次检查失败(不代表真的没更新):")
         for e in errors:
@@ -3962,9 +4303,11 @@ def cmd_check_updates(config, kb, args, out) -> int:
     payload = {
         "command": "check-updates",
         "status": "success",
-        "creators": [{"uid": c["uid"], "name": c["name"], "new_videos": len(c["new_videos"])}
+        "creators": [{"uid": c["uid"], "name": c["name"], "new_videos": len(c["new_videos"]),
+                      "season_filled": len(c.get("season_filled") or [])}
                      for c in (updates or [])],
         "new_total": sum(len(c["new_videos"]) for c in (updates or [])),
+        "season_filled_total": sum(len(c.get("season_filled") or []) for c in (updates or [])),
         # checked_ok=false 表示结果不可信(有博主没查成功),agent 不要当成"确实没更新"
         "checked_ok": not errors,
     }
@@ -4090,6 +4433,47 @@ def _process_one_video(config, kb, args, input_str, content, mode, keep_video) -
     return payload
 
 
+def _process_one_season(config, kb, args, input_str, season_id, mode, keep_video) -> Dict[str, Any]:
+    """整个合集：逐个视频走同一条流水线，最后给一份合集级汇总。
+
+    「合集」不是一个新流程，只是「一批视频」的循环，所以这里不重新实现
+    任何下载/转写逻辑，只负责参数解析与结果汇总。
+    """
+    try:
+        page_filter = _parse_pages(getattr(args, "pages", None))
+    except ValueError as exc:
+        print(f"参数错误: {exc}")
+        return {"input": input_str, "input_type": "season", "season_id": str(season_id),
+                "status": "failed", "error_code": "bad_pages", "message": str(exc)}
+
+    limit = int(getattr(args, "limit", 0) or 0)
+    # 合集默认不设上限：传了合集链接就是要整个合集，用博主的默认 20 去截断
+    # 会让 29 集的合集「悄悄少 9 个」。显式 --limit 才限制。
+    ok = kb.process_season(season_id, keep_video=keep_video,
+                           stream_type=args.stream_type, process_mode=mode,
+                           pages=page_filter, limit=limit)
+    summary = kb._last_season_result or {}
+
+    payload: Dict[str, Any] = {
+        "input": input_str,
+        "input_type": "season",
+        "season_id": str(season_id),
+        "title": summary.get("title", ""),
+        "total": summary.get("total", 0),
+        "processed": summary.get("processed", 0),
+        "success_count": summary.get("success", 0),
+        "failed_count": summary.get("failed", 0),
+        "status": "success" if ok else "partial" if summary.get("success") else "failed",
+        "mode": mode,
+        "videos": summary.get("videos", []),
+    }
+    if summary.get("skipped"):
+        payload["skipped"] = summary["skipped"]
+    if not ok:
+        payload["message"] = "部分视频处理失败，详见 videos[].error_code"
+    return payload
+
+
 def cmd_process(config, kb, args, out) -> int:
     if not args.input:
         print("请提供至少一个输入(视频URL/BV号或博主UID/URL)")
@@ -4113,15 +4497,37 @@ def cmd_process(config, kb, args, out) -> int:
             continue
 
         if input_type == "video":
-            # 三种方式走同一条实现：单视频永远产生同一份 JSON 契约
-            payload = _process_one_video(config, kb, args, input_str, content,
-                                         mode or "full", keep_video)
+            # --season-all：这个 BV 属于某个合集时，整包处理该合集
+            if getattr(args, "season_all", False):
+                season = (kb._meta_of(content) or {}).get("season") or {}
+                season_id = str(season.get("season_id") or "").strip()
+                if season_id:
+                    print(f"该视频属于合集「{season.get('title') or season_id}」，按合集处理")
+                    payload = _process_one_season(config, kb, args, input_str,
+                                                  season_id, mode or "full", keep_video)
+                else:
+                    print("该视频不属于任何合集，按单个视频处理")
+                    payload = _process_one_video(config, kb, args, input_str, content,
+                                                 mode or "full", keep_video)
+            else:
+                # 三种方式走同一条实现：单视频永远产生同一份 JSON 契约
+                payload = _process_one_video(config, kb, args, input_str, content,
+                                             mode or "full", keep_video)
+            results.append(payload)
+            if payload["status"] == "success":
+                total_success += 1
+        elif input_type == "season":
+            payload = _process_one_season(config, kb, args, input_str, content,
+                                          mode or "full", keep_video)
             results.append(payload)
             if payload["status"] == "success":
                 total_success += 1
         else:
-            # 博主链接才需要批量爬取
-            result = kb.process_input(input_str, args.limit, keep_video, args.stream_type)
+            # 博主链接才需要批量爬取。--limit 不传时按博主的默认 20
+            if getattr(args, "season_all", False):
+                print("[提示] --season-all 只对视频输入生效；博主输入本来就按合集目录分层")
+            creator_limit = args.limit if args.limit is not None else 20
+            result = kb.process_input(input_str, creator_limit, keep_video, args.stream_type)
             results.append(result)
             if result.get("success", False) or result.get("success_count", 0) > 0:
                 total_success += 1

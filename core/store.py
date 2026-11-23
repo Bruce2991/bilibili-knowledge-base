@@ -30,6 +30,7 @@ from .paths import (  # noqa: F401
     pattern_candidates,
     render_filename,
     safe_title,
+    season_dir_name,
     template_of,
 )
 
@@ -233,12 +234,62 @@ def _columns(conn, table: str, cache_key: str) -> set[str]:
     return _COLUMN_CACHE[cache_key]
 
 
+def season_dir_for(config: dict, bvid: str) -> str:
+    """按库里记录的合集名算出目录名；没有记录/没有合集返回空串。
+
+    为什么放在 store 而不是 paths：paths 只做纯字符串规则，
+    「这个视频属于哪个合集」是数据库里的事实。
+    **不缓存**：调用方（主脚本 / 流水线）各自持有一次运行内的缓存，
+    这里再加一层只会让两处缓存的失效时机不一致。
+    """
+    conn = _connect(config)
+    if conn is None:
+        return ""
+    try:
+        row = conn.execute(
+            "SELECT season_title FROM videos WHERE bvid = ?", (bvid,)).fetchone()
+    except sqlite3.Error:
+        return ""
+    finally:
+        conn.close()
+    title = str((row[0] if row else "") or "").strip()
+    if not title:
+        return ""
+    return season_dir_name(title)
+
+
+def needs_season_metadata(config: dict, bvid: str) -> bool:
+    """该视频的合集归属是否需要（重新）确定。
+
+    和 `needs_metadata` 的区别：那个看 title，这个看 `season_id` 是否为 NULL。
+    「已经查过、确实没有合集」会写成空串，所以不会每次运行都去问一遍接口——
+    否则每个视频每次都多打一次详情接口，触发 412 只是时间问题。
+    表里没有这两列（老库）时直接返回 False，让调用方跳过。
+    """
+    conn = _connect(config)
+    if conn is None:
+        return False
+    try:
+        existing = _columns(conn, "videos", f"{config.get('database_path')}::videos")
+        if existing and "season_id" not in existing:
+            return False
+        row = conn.execute(
+            "SELECT season_id FROM videos WHERE bvid = ?", (bvid,)).fetchone()
+        return row is None or row[0] is None
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
 def update_video(config: dict, bvid: str, **fields: Any) -> bool:
     """更新 videos 表的若干字段（值为 None 的忽略，表里没有的列自动跳过）。"""
     allowed = {"download_path", "audio_path", "transcript_path", "summary_path",
                "status", "processing_type", "subtitle_source", "title",
                # 元数据：以前只有「全流程」写，导致先跑 --mode subtitle 的视频标题一直是 NULL
-               "uid", "description", "publish_time", "duration", "view_count"}
+               "uid", "description", "publish_time", "duration", "view_count",
+               # 合集（0.7.2）：记下视频属于哪个合集，离线也能算出目录 / 查合集归属
+               "season_id", "season_title"}
     wanted = [(k, v) for k, v in fields.items() if k in allowed and v is not None]
     if not wanted:
         return False

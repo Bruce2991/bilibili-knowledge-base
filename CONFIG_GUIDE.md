@@ -305,9 +305,9 @@ python scripts/run.py --init-config
 ```json
 {
     "video": "{safe_title}_{bvid}.mp4",
-    "audio_extracted": "{bvid}.mp3",
+    "audio_extracted": "{safe_title}_{bvid}.mp3",
     "audio_stream": "{safe_title}_{bvid}.{ext}",
-    "transcript_raw": "{bvid}_raw.md",
+    "transcript_raw": "{safe_title}_{bvid}_raw.md",
     "summary": "{safe_title}_{bvid}.md",
     "knowledge_entry": "{bvid}.json"
 }
@@ -315,11 +315,36 @@ python scripts/run.py --init-config
 
 - **可用变量**：
   - `{bvid}` - 视频 BV 号（必填，**强烈建议保留**）
-  - `{safe_title}` - 清理非法字符后的标题
+  - `{safe_title}` - 清理非法字符后的标题（默认截断到 20 字）
   - `{creator_name}` - UP 主名
   - `{publish_date}` - 发布日期（YYYYMMDD 格式）
   - `{ext}` - 文件扩展名（m4a/mp3 等）
 - **注意**：变量必须用大括号包裹；非变量字符会原样输出
+- **升级提示**：0.7.0 之前音频/文字稿是 `{bvid}.mp3` / `{bvid}_raw.md`（不带标题）。
+  老名字仍会被探测识别，不会重下；想统一命名见 `scripts/migrate_part_titles.py`
+
+#### `file_layout` 块
+```json
+{
+    "organize_by_creator": true,
+    "organize_by_season": true
+}
+```
+
+| 字段 | 类型 | 默认 | 说明 |
+|------|------|------|------|
+| `organize_by_creator` | 布尔 | `true` | 产物按博主名再分一层：`downloads/某UP主/标题_BV.mp4` |
+| `organize_by_season` | 布尔 | `true` | 视频属于播放合集时再分一层合集名：`downloads/某UP主/合集名/标题_BV.mp4` |
+
+- 层次顺序固定 `博主 / 合集 / 多P汇总`，三个开关都不区分触发方式（订阅、单视频、合集一致）
+- 关掉也只是**不再新分目录**：现有子目录里的文件照样能被递归探测到，不会重下
+
+#### `fill_season`
+- **类型**：布尔值
+- **默认值**：`true`
+- **说明**：订阅检查发现新视频属于某个播放合集时，是否把该合集里还没处理过的视频一起入队
+- **跳过规则**：已在 `processing_jobs` 里（跑过 / 跑挂 / 正在跑）的一律不重复入队
+- **关掉的影响**：只处理新视频本身（产物照样进合集目录），合集里的历史视频不会自动补齐
 
 ---
 

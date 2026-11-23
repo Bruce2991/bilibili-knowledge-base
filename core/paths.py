@@ -94,6 +94,17 @@ def safe_dirname(text: Any) -> str:
     return safe_title(text, limit=0)
 
 
+# 合集目录名的长度上限。合集名经常是「【零基础必看】RAG 如何处理PDF与Word 文档，
+# 一个视频彻底讲透，全程干货无废话」这种整句标题，不截断会把路径顶到 Windows
+# 的 260 字符上限（博主层 + 合集层 + 标题_BV 层 + 文件名 叠加）。
+SEASON_LIMIT = 40
+
+
+def season_dir_name(text: Any) -> str:
+    """合集目录名：清洗同 `safe_dirname`，但截断到 `SEASON_LIMIT`。"""
+    return safe_title(text, limit=SEASON_LIMIT)
+
+
 def render_filename(template: str, bvid: str, safe_title: str = "", ext: str = "",
                     page: Any = "", **extra: Any) -> str:
     """按模板渲染文件名；缺变量时退化为安全默认名（与旧实现一致）。"""
@@ -155,18 +166,34 @@ def creator_layer_enabled(config: dict) -> bool:
     return bool(layout.get("organize_by_creator", True))
 
 
-def resolve_dir(config: dict, kind: str, *, creator_name: Optional[str] = None,
-                group: Optional[str] = None) -> str:
-    """产物目录（可能带博主层与多P汇总层）。
+def season_layer_enabled(config: dict) -> bool:
+    """产物是否按「合集」名再分一层（`file_layout.organize_by_season`，默认开）。
 
-    层次顺序固定为 `<根>/[博主]/[多P汇总]/`：博主层在外，便于「按人归档」；
-    多P层在内，一个视频的所有 P 必落在同一个文件夹里，跟在博主目录下也一样。
+    与博主层同样的取舍：一刀切。订阅补合集、单独下某个合集视频、在合集里跑分P，
+    走的都是同一条目录规则，不会因为触发方式不同而各落一份。
+    """
+    layout = (config or {}).get("file_layout")
+    if not isinstance(layout, dict):
+        return True
+    return bool(layout.get("organize_by_season", True))
+
+
+def resolve_dir(config: dict, kind: str, *, creator_name: Optional[str] = None,
+                group: Optional[str] = None, season: Optional[str] = None) -> str:
+    """产物目录（可能带博主层、合集层与多P汇总层）。
+
+    层次顺序固定为 `<根>/[博主]/[合集]/[多P汇总]/`：
+    博主在最外（按人归档），合集其次（一个合集一个文件夹），
+    多P汇总在最内（一个视频的所有 P 必须落在同一个文件夹里，
+    这一点在合集目录下同样成立）。
     """
     base = base_dir(config, kind)
     if not base:
         return ""
     if creator_name and creator_layer_enabled(config):
         base = _sub(base, creator_name)
+    if season and season_layer_enabled(config):
+        base = _sub(base, season)
     if group:
         base = _sub(base, group)
     return base
@@ -181,17 +208,19 @@ def template_of(config: dict, kind: str, template_key: Optional[str] = None) -> 
 def artifact_path(config: dict, kind: str, bvid: str, title: Any = "", *,
                   ext: str = "", page: Any = "", publish_date: str = "",
                   creator_name: Optional[str] = None, group: Optional[str] = None,
+                  season: Optional[str] = None,
                   template_key: Optional[str] = None) -> str:
     """算出一个产物应写到哪：目录 + 文件名。目录没配置/建不出来时返回空串。
 
     标题为空时不生成 `_BV1xx.mp4` 这种残名，而是退化成 `BV1xx.mp4`：
     拿不到标题属于接口异常，退化后至少还能被探测规则认出来。
 
-    **会顺手把父目录建好**。产物现在可能落在 `博主/` `博主/标题_BV/` 这些
+    **会顺手把父目录建好**。产物现在可能落在 `博主/合集/标题_BV/` 这些
     本来不存在的层级里，而 ffmpeg 和 open() 都不会自己建目录——漏了就会静默失败
     （临时文件留下了、成品没生成），排查起来极其费时。
     """
-    directory = resolve_dir(config, kind, creator_name=creator_name, group=group)
+    directory = resolve_dir(config, kind, creator_name=creator_name, group=group,
+                            season=season)
     if not directory:
         return ""
     template = template_of(config, kind, template_key)
@@ -239,18 +268,19 @@ def part_group(title: Any, bvid: str) -> str:
 
 
 def part_path(config: dict, kind: str, bvid: str, title: Any, page: int, *,
-              ext: str = "", creator_name: Optional[str] = None) -> str:
-    """第 `page` P 的产物路径：`<根>/[博主]/{标题20}_{BV}/{标题20}_{BV}_P{n}.<ext>`。
+              ext: str = "", creator_name: Optional[str] = None,
+              season: Optional[str] = None) -> str:
+    """第 `page` P 的产物路径：`<根>/[博主]/[合集]/{标题20}_{BV}/{标题20}_{BV}_P{n}.<ext>`。
 
-    多 P 的目录层级与单 P 一致（都受 organize_by_creator 控制），
-    所以同一个多 P 视频无论单独处理还是在博主目录下，结构完全相同。
+    多 P 的目录层级与单 P 一致（都受 organize_by_creator / organize_by_season 控制），
+    所以同一个多 P 视频无论单独处理、在博主目录下、还是在某个合集里，结构完全相同。
 
     文件名同时带标题与 P 序号：把文件单独拎出来、或在只显示文件名的界面里，
     也能立刻认出是「哪个视频的第几 P」。
     """
     if kind not in PART_TEMPLATES:
         raise ValueError(f"未知产物类型: {kind}")
-    directory = resolve_dir(config, kind, creator_name=creator_name,
+    directory = resolve_dir(config, kind, creator_name=creator_name, season=season,
                             group=part_group(title, bvid))
     if not directory:
         return ""

@@ -4,6 +4,44 @@
 
 ---
 
+## [0.7.2] - 2026-11-23 — 合集（播放合集）支持
+
+两个需求：**能下载整个合集**、**订阅时按合集分文件夹并整包补齐**。
+
+### 新增
+- **合集下载**：直接传合集链接即可整包处理
+  - 支持 `space.bilibili.com/<mid>/channel/collectiondetail?sid=xxx`
+  - 支持 `bilibili.com/list/<mid>?sid=xxx`
+  - 支持 `medialist/play/<mid>?business=space_collection&business_id=xxx`
+  - 合集列表走 `x/polymer/web-space/seasons_archives_list`，自动翻页（30/页），
+    **mid 可省略**，合集链接里没 mid 也能取
+- **`--season-all`**：传入的 BV 属于某个合集时，顺带把整个合集处理一遍。
+  默认仍只处理这一个视频——一个 BV 突然拉 29 个视频太意外
+- **产物按合集分文件夹**：`<博主>/<合集名>/<标题_BV>.mp4`，
+  多 P 视频仍是 `<博主>/<合集名>/<标题_BV>/<标题_BV>_P2.mp4`。
+  开关 `file_layout.organize_by_season`（默认开）
+- **订阅整包补齐**：`--check-updates` 发现新视频属于合集时，把该合集里
+  还没入队/没处理过的视频一起入队（开关 `fill_season`，默认开）。
+  已在 `processing_jobs` 里的（跑过、跑挂、正在跑）一律跳过
+- `videos` 新增 `season_id` / `season_title`：**NULL = 还没查过，空串 = 查过但没有合集**。
+  这个区分是必要的，否则每个视频每次运行都要多打一次详情接口
+- 合集级 JSON：`input_type=season`，带 `total / processed / success_count /
+  failed_count / videos[]`；`check-updates` 增加 `season_filled_total`
+
+### 修复
+- **字幕归档漏了合集层**：下载/总结的路径由主脚本算（带合集层），
+  字幕归档由 `core/pipeline.py` 自己拼（没带），导致同一个视频的四类产物分家。
+  实测发现后统一到 `core.store.season_dir_for()` 一处解析
+- **`--limit` 默认 20 会截断合集**：29 集的合集只处理前 20 个且没有任何提示。
+  现在 `--limit` 默认不设值：博主仍是 20，合集默认全部
+
+### 变更
+- `--limit` 的帮助文案区分两种语义（博主=爬多少，合集=最多处理前几个）
+- 合集名自动去掉 `合集·` 前缀，目录名超过 40 字截断（避免 Windows 路径过长）
+- 合集内视频的文件名仍用**视频自己的标题**，不用合集的 EP 标题（`S1-0 引言…`）
+
+---
+
 ## [0.7.1] - 2026-11-23 — 分P 产物带标题（可读性收尾）
 
 修 0.7.0 遗留下来的「文件认不出是谁」问题：多 P 产物叫 `P2.mp4`，数据库里
