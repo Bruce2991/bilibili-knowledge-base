@@ -4,6 +4,27 @@
 
 ---
 
+## [0.8.0] - 2026-12-08 — 交付复用硬化（阶段一 + 阶段二）
+
+### 修复（阶段一）
+- **任务认领原子化（T-1）**：`get_next_job` 改为单条 `UPDATE ... RETURNING` 一次完成「选中 + 置为 running」，SQLite < 3.35 时退回 `BEGIN IMMEDIATE` 事务。`process_queue` 删除重复的「标记运行中」二次写。
+  - 影响：两个 worker（cron `--queue-one-shot` 与手动 `--process-queue`）并发时不再重复处理同一条任务，避免重复下载 / 重复转写 / 重复调 LLM。
+- **路径超长（T-2）**：`core/paths.py` 的 `safe_dirname` 由不截断改为截断到 40 字（`SEASON_LIMIT`）；`artifact_path` / `part_path` 建目录失败不再静默吞掉，打印目录与异常；完整路径超过 255 时告警。
+- **子进程中文乱码（T-3）**：新增 `_decode_subprocess_output()`，yt-dlp / ffmpeg 合并 / 提取音频三处改为先取 bytes，再按「系统编码 → UTF-8 → GBK」解码。以前强制 UTF-8 导致中文报错全变乱码。
+
+### 改动（阶段二，交付复用）
+- `SKILL.md` 的 `description` 从 773 字节压到 **152 字节**（规则上限 160）；触发词移到正文首段，不再因超长被截断而“装了不触发”。
+- `INSTALL.md`：版本号与日期更新到 0.8.0 / 2026-12-08；修正重复的章节编号（2.2 → 2.3）；Python 要求改为 3.10+（实测 3.12）；补充 `venv/` 与 `python-env.txt` 绑定本机、拿到别人的包需删除重建的说明；「分享给朋友」章节补上必须先删的本机专属内容清单。
+
+### 新增
+- `tests/pipeline/test_reliability.py`：5 个回归用例（原子认领不重复、空队列返回 None、长博主名截断、长路径不超 260、GBK 输出不乱码）。
+
+### 测试
+- `pytest tests/pipeline`：167 passed / 0 failed（原 162 + 新增 5）。
+- `tests/smoke.py`：18 通过 / 0 失败。
+
+---
+
 ## [0.7.4] - 2026-12-08 — 可靠性修复（队列分流 / SQLite 并发 / 子进程超时）
 
 ### 修复

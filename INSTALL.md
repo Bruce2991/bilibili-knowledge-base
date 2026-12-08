@@ -1,6 +1,6 @@
 # bilibili-knowledge-base 安装与使用指南
 
-> 版本：0.2.0 | 更新时间：2026-06-14
+> 版本：0.8.0 | 更新时间：2026-12-08
 > 支持平台：🪟 Windows · 🍎 macOS · 🐧 Linux
 
 ---
@@ -35,11 +35,11 @@
 | 🍎 macOS (Apple Silicon) | ✅ 推荐 | M1/M2/M3 比 Intel Mac 快 3-5 倍 |
 | 🐧 Linux | ✅ 可用 | 基本兼容 |
 
-### 2.2 软件
+### 2.3 软件
 
 | 软件 | 用途 | 安装方式 |
 |------|------|----------|
-| Python 3.8+ | 运行时 | [python.org](https://python.org) |
+| Python 3.10+ | 运行时（实测 3.12） | [python.org](https://python.org) |
 | FFmpeg | 音视频处理 | 见下方 |
 | Git（可选） | 获取代码 | — |
 
@@ -114,6 +114,11 @@ python scripts/run.py --init-config
 # 或手动复制
 cp config.example.yaml config.yaml
 ```
+
+> 🧭 **首次运行不要跳过 `run.py`**：它会自动创建 `venv/` 并写入 `python-env.txt`（记录本机解释器路径）。
+> 这两个东西**绑定当前机器**，所以：从别人那里拿到的包里如果带着 `venv/` 或 `python-env.txt`，
+> 直接删掉再跑 `python scripts/run.py --doctor`，让它在本机重建。
+> 如果报「找不到 …\\venv\\Scripts\\python.exe」，就是这个原因。
 
 编辑 `config.yaml`，必填项：
 
@@ -299,6 +304,12 @@ A: B站 DASH 流音视频分离。尝试 `--stream-type audio` 直接下载音�
 如果要把这个 skill 分享给别人：
 
 1. ✅ 确认 `config.yaml` 中的 `llm_api_key` 和 `cookies_file` 已清空
-2. ✅ 把整个文件夹打包为 zip
-3. ✅ 告知对方按本指南的"安装步骤"操作
-4. ❌ **绝对不要**把含真实 API Key 的 `config.yaml` 发出去
+2. ✅ **先删掉这些本机专属内容再打包**（否则对方会踩坑）：
+   - `venv/`（虚拟环境，绑定本机解释器路径，几百 MB）
+   - `python-env.txt`（记录本机 Python 路径）
+   - `config.yaml`（含本机数据目录与 Cookies 路径，用 `config.example.yaml` 代替）
+   - `downloads/` `audio/` `transcripts/` `summaries/` `*.db`（自己的数据）
+   - `logs/`、`__pycache__/`、`.pytest_cache/`、`tmp/`
+3. ✅ 把剩下的文件夹打包为 zip
+4. ✅ 告知对方按本指南的「安装步骤」操作，首次跑 `python scripts/run.py --doctor`
+5. ❌ **绝对不要**把含真实 API Key 的 `config.yaml` 发出去

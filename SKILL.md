@@ -1,10 +1,13 @@
 ---
 name: bilibili-knowledge-base
-description: 自动构建 B 站视频个人知识库。输入 B 站视频链接/BV号/博主UID，自动下载视频或音频流、Whisper 语音转文字、LLM 生成结构化总结，存入 SQLite 知识库。支持 UP 主批量爬取与订阅更新、处理队列、yt-dlp 断点续传 fallback、412 限流退避。跨平台可移植（Windows/macOS/Linux），依赖按需加载，未装 torch/whisper 时下载与查询类命令仍可用。Use when 用户需要处理 B 站视频、下载 B 站视频/字幕、整理 B 站内容为笔记或知识库、订阅 B 站 UP 主更新、把视频转成文字稿。触发条件：B 站链接、BV 号、space.bilibili.com 主页、"下载这个视频"、"整理这个视频"、"提取字幕"、"订阅这个 UP 主"、"建知识库"等。
-version: 0.7.4
+description: B站视频知识库：下载视频或字幕、Whisper转写、LLM总结入库，支持UP主批量与订阅更新。触发：B站链接/BV号/UP主页。
+version: 0.8.0
 ---
 
 # Bilibili Knowledge Base Skill
+
+**触发词**：B站链接 / BV 号 / `space.bilibili.com/<uid>` 主页 / “下载这个视频” / “整理这个视频” /
+“提取字幕” / “订阅这个 UP 主” / “建知识库”。
 
 自动爬取 B 站视频，构建个人可搜索的知识库。支持由当前对话 LLM 直接生成总结，无需额外配置 API Key。
 

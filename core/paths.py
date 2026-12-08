@@ -90,8 +90,12 @@ def safe_title(text: Any, limit: int = TITLE_LIMIT) -> str:
 
 
 def safe_dirname(text: Any) -> str:
-    """目录名：清洗规则同上，但不截断（博主名通常不长，截断反而易撞名）。"""
-    return safe_title(text, limit=0)
+    """目录名：清洗规则同上，但截断到 `SEASON_LIMIT`（40 字）。
+
+    博主名过长会与深目录（博主层 + 合集层 + 标题_BV 层 + 文件名）叠加，
+    顶破 Windows 260 字符路径上限，导致 makedirs / 落盘静默失败。
+    """
+    return safe_title(text, limit=SEASON_LIMIT)
 
 
 # 合集目录名的长度上限。合集名经常是「【零基础必看】RAG 如何处理PDF与Word 文档，
@@ -234,8 +238,11 @@ def artifact_path(config: dict, kind: str, bvid: str, title: Any = "", *,
     path = os.path.join(directory, filename)
     try:
         os.makedirs(directory, exist_ok=True)
-    except OSError:
+    except OSError as exc:
+        print(f"[路径告警] 创建目录失败: {directory}（{exc}）")
         return ""
+    if len(path) > 255:
+        print(f"[路径告警] 完整路径长度 {len(path)} 超过 255，可能顶破 Windows 260 上限: {path}")
     return path
 
 
@@ -293,8 +300,11 @@ def part_path(config: dict, kind: str, bvid: str, title: Any, page: int, *,
     path = os.path.join(directory, filename)
     try:
         os.makedirs(directory, exist_ok=True)
-    except OSError:
+    except OSError as exc:
+        print(f"[路径告警] 创建目录失败: {directory}（{exc}）")
         return ""
+    if len(path) > 255:
+        print(f"[路径告警] 完整路径长度 {len(path)} 超过 255，可能顶破 Windows 260 上限: {path}")
     return path
 
 

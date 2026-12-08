@@ -8,6 +8,7 @@ import subprocess
 import json
 import time
 import sqlite3
+import locale
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 from typing import List, Dict, Optional, Tuple, Any
@@ -973,6 +974,23 @@ def _connect_db(db_path: str, timeout: float = 30.0):
     return conn
 
 
+def _decode_subprocess_output(raw: bytes) -> str:
+    """把子进程 stderr 字节按系统编码解码，避免强制 UTF-8 导致的乱码。
+
+    Windows 中文环境下 ffmpeg/yt-dlp 输出的是 GBK 字节，若直接按 UTF-8 解码
+    （哪怕带 errors='replace'）中文会全变乱码，等于没有诊断日志。这里按顺序
+    尝试「系统首选编码 → UTF-8 → GBK」，全都解不了才退回 UTF-8 + replace 兜底。
+    """
+    if not raw:
+        return ""
+    for enc in (locale.getpreferredencoding(False), "utf-8", "gbk"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 class BilibiliKnowledgeBase:
     def __init__(self, config: dict = None):
         self.config = config or load_config()
@@ -1863,9 +1881,10 @@ class BilibiliKnowledgeBase:
 
             print(f"[yt-dlp fallback] 开始下载: {os.path.basename(output_path)}")
             result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    encoding='utf-8', errors='replace', timeout=600)
+                                    timeout=600)
             if result.returncode != 0:
-                print(f"[yt-dlp fallback] 失败 rc={result.returncode}: {(result.stderr or '')[-300:]}")
+                err_text = _decode_subprocess_output(result.stderr)
+                print(f"[yt-dlp fallback] 失败 rc={result.returncode}: {err_text[-300:]}")
                 return False
 
             # 确认产物(yt-dlp 可能按实际编码改扩展名)
@@ -1890,18 +1909,18 @@ class BilibiliKnowledgeBase:
         try:
             print(f"合并音视频: {os.path.basename(output_path)}")
             import subprocess
-            # Windows 中文环境 subprocess.run(text=True) 默认用 GBK 解码,
-            # ffmpeg 输出含中文时会触发 UnicodeDecodeError 导致线程崩溃。
-            # 用 encoding='utf-8' + errors='replace' 解决,同时避免卡死。
+            # Windows 中文环境 ffmpeg/yt-dlp 输出 GBK 字节,不能按 UTF-8 强解
+            # (否则中文变乱码)。统一取 bytes 后交给 _decode_subprocess_output,
+            # 按「系统编码 → UTF-8 → GBK」顺序解码,可读且不会卡死。
             result = subprocess.run(
                 ['ffmpeg', '-i', video_path, '-i', audio_path, '-c', 'copy', '-y', output_path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                encoding='utf-8', errors='replace', timeout=1800
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800
             )
             if result.returncode == 0:
                 return True
             else:
-                print(f"ffmpeg错误: {result.stderr[:500]}")
+                err_text = _decode_subprocess_output(result.stderr)
+                print(f"ffmpeg错误: {err_text[:500]}")
                 return False
         except subprocess.TimeoutExpired:
             print(f"合并音视频超时: {os.path.basename(output_path)}，超过 1800 秒未完成")
@@ -1932,14 +1951,14 @@ class BilibiliKnowledgeBase:
             result = subprocess.run(
                 ['ffmpeg', '-i', video_path, '-vn', '-acodec', 'libmp3lame',
                  '-ac', '1', '-ar', '16k', '-y', audio_path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                encoding='utf-8', errors='replace', timeout=1800
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=1800
             )
             if result.returncode == 0:
                 print(f"音频提取完成: {audio_path}")
                 return audio_path
             else:
-                print(f"音频提取失败 {bvid}: {result.stderr[:300]}")
+                err_text = _decode_subprocess_output(result.stderr)
+                print(f"音频提取失败 {bvid}: {err_text[:300]}")
                 return None
         except subprocess.TimeoutExpired:
             print(f"音频提取超时 {bvid}: {os.path.basename(video_path)}，超过 1800 秒未完成")
@@ -3193,18 +3212,67 @@ class BilibiliKnowledgeBase:
             conn.close()
 
     def get_next_job(self) -> Optional[Dict]:
-        """获取下一个待处理任务(按priority降序,created_at升序)"""
-        conn = _connect_db(self.config["database_path"])
-        cursor = conn.cursor()
-        cursor.execute('''
-        SELECT id, bvid, uid, priority, estimated_seconds, retry_count, mode, output_root
-        FROM processing_jobs
-        WHERE status = 'pending'
-        ORDER BY priority DESC, created_at ASC
-        LIMIT 1
-        ''')
-        row = cursor.fetchone()
-        conn.close()
+        """原子认领下一个待处理任务(按priority降序,created_at升序)。
+
+        原来「SELECT pending」和「UPDATE running」分在两条连接里做,两个 worker
+        并发时会同时 SELECT 到同一条任务,视频被下载/转写/调 LLM 两遍。这里改成
+        单条 UPDATE ... RETURNING 把「选中 + 置为 running」合成一步,拿不到行就
+        返回 None(队列空,或被别的 worker 抢走了)。
+
+        SQLite < 3.35 不支持 RETURNING 时,退回 BEGIN IMMEDIATE 事务把
+        SELECT + UPDATE 包在一起(写锁保证同样只有一方能成功)。
+        """
+        db_path = self.config["database_path"]
+        cols = "id, bvid, uid, priority, estimated_seconds, retry_count, mode, output_root"
+
+        if sqlite3.sqlite_version_info >= (3, 35, 0):
+            conn = _connect_db(db_path)
+            try:
+                row = conn.execute(f"""
+                    UPDATE processing_jobs
+                    SET status='running', started_at=CURRENT_TIMESTAMP
+                    WHERE id = (
+                        SELECT id FROM processing_jobs
+                        WHERE status='pending'
+                        ORDER BY priority DESC, created_at ASC
+                        LIMIT 1
+                    )
+                    RETURNING {cols}
+                """).fetchone()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        else:
+            # 旧版 SQLite 兜底：autocommit + BEGIN IMMEDIATE 抢写锁,再 SELECT+UPDATE。
+            conn = sqlite3.connect(db_path, timeout=30.0)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.isolation_level = None  # 关闭隐式事务,手动控制 BEGIN/COMMIT
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(f"""
+                    SELECT {cols}
+                    FROM processing_jobs
+                    WHERE status='pending'
+                    ORDER BY priority DESC, created_at ASC
+                    LIMIT 1
+                """).fetchone()
+                if row:
+                    conn.execute(
+                        "UPDATE processing_jobs SET status='running', "
+                        "started_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (row[0],),
+                    )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
         if not row:
             return None
         return {
@@ -3236,12 +3304,7 @@ class BilibiliKnowledgeBase:
 
             print(f"\n取到任务: {job['bvid']} (job_id={job['id']})")
 
-            # 标记为运行中
-            conn = _connect_db(self.config["database_path"])
-            cursor = conn.cursor()
-            cursor.execute("UPDATE processing_jobs SET status='running', started_at=CURRENT_TIMESTAMP WHERE id=?", (job["id"],))
-            conn.commit()
-            conn.close()
+            # 状态已在 get_next_job 里原子地置为 running,这里不再二次写。
 
             # 子进程超时已下沉到各自函数（ffmpeg 合并/提取音频里各自带 timeout=1800）
 
