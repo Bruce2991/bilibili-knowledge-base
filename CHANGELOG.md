@@ -4,6 +4,44 @@
 
 ---
 
+## [0.7.4] - 2026-12-08 — 可靠性修复（队列分流 / SQLite 并发 / 子进程超时）
+
+### 修复
+- **队列不再把「需要用户介入」当临时失败重试**（`scripts/bilibili_knowledge_base.py` `process_queue`）：
+  - 失败分支现在读取 `_last_pipeline_result` 的 `error_code` / `needs_user`。
+  - `cookie_expired` / `rate_limited`（`NEEDS_USER_CODES`）→ 任务置 `needs_user`，**不 sleep、不增加 retry_count**，避免在已被风控时重复打接口。
+  - `video_not_found` 等（`FATAL_CODES`）→ 直接 `permanent_failed`，不再白等 390 秒。
+  - 只有真正的临时失败才走原有 3 次退避重试。
+  - 每轮处理前复位 `_last_pipeline_result`，避免读到上一个任务的残留结果。
+- **SQLite 并发写不再静默失败**：
+  - `core/store.py` 的 `_connect()` 改为 `timeout=30` + `PRAGMA journal_mode=WAL` + `PRAGMA busy_timeout=30000`。
+  - 主脚本新增 `_connect_db()` 统一连接入口，队列/任务表相关 11 处调用点全部改用它（`get_next_job`、`process_queue` 三处、`get_queue_status`、`retry_failed_jobs`、`enqueue_video`、`preview_retry_failed`、`_ensure_video_row`、`check_creator_updates`、`_season_fill_candidates`）。
+  - `update_video` / `update_part` / `ensure_part_row` / `sync_video_status` 的 `except sqlite3.Error` 增加中文告警日志，返回值契约不变。
+- **ffmpeg 子进程不会再无限挂起**：`_merge_with_ffmpeg` 与 `extract_audio` 的 `subprocess.run` 加 `timeout=1800`，并新增 `subprocess.TimeoutExpired` 处理（打印文件名与超时秒数，分别返回 `False` / `None`）。
+- 删除 `process_queue` 中计算后从未被使用的 `timeout` 变量，原处留注释说明超时已下沉到各函数。
+
+### 新增
+- `tests/pipeline/test_queue_retry.py`：3 个队列回归用例（needs_user 不重试 / 致命错误不重试 / 临时错误才重试）。此前队列重试分支零覆盖，159 个既有用例无法拦截上述缺陷。
+
+### 测试
+- `pytest tests/pipeline`：162 passed / 0 failed（原 159 + 新增 3）。
+- `tests/smoke.py`：18 通过 / 0 失败。
+
+---
+
+## [0.7.3] - 2026-11-30 — 补 QClaw 期演进史
+
+### 新增
+- `docs/04-QClaw期演进史.md`：2026-04 ~ 2026-11 的形成过程（CP 拆分 → CP Python 重写 → 2026-11-19 并入本 skill）、
+  6 条仍然有效的设计决策（状态机只做展示、已存在即跳过、CP 失败不自动转 Whisper、NULL vs 空串语义、多存储目录、审计看汇总对明细），
+  4 条踩坑教训（跨 skill subprocess 接口断链、建表漏字段、可移植化四原则、cwd 解析相对路径）。
+- `SKILL.md`「架构优化点」增加指向该文档的入口。
+
+### 改动
+- 无代码改动；仅文档与版本号。
+
+---
+
 ## [0.7.2] - 2026-11-23 — 合集（播放合集）支持
 
 两个需求：**能下载整个合集**、**订阅时按合集分文件夹并整包补齐**。

@@ -965,6 +965,14 @@ def _friendly_llm_error(status: int, message: str) -> str:
     return f"HTTP {status}：{text}"
 
 
+def _connect_db(db_path: str, timeout: float = 30.0):
+    """统一的 SQLite 连接入口：开 WAL + busy_timeout，避免并发写时静默锁失败。"""
+    conn = sqlite3.connect(db_path, timeout=timeout)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
+
+
 class BilibiliKnowledgeBase:
     def __init__(self, config: dict = None):
         self.config = config or load_config()
@@ -1888,13 +1896,16 @@ class BilibiliKnowledgeBase:
             result = subprocess.run(
                 ['ffmpeg', '-i', video_path, '-i', audio_path, '-c', 'copy', '-y', output_path],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                encoding='utf-8', errors='replace'
+                encoding='utf-8', errors='replace', timeout=1800
             )
             if result.returncode == 0:
                 return True
             else:
                 print(f"ffmpeg错误: {result.stderr[:500]}")
                 return False
+        except subprocess.TimeoutExpired:
+            print(f"合并音视频超时: {os.path.basename(output_path)}，超过 1800 秒未完成")
+            return False
         except Exception as e:
             print(f"合并失败: {e}")
             return False
@@ -1922,7 +1933,7 @@ class BilibiliKnowledgeBase:
                 ['ffmpeg', '-i', video_path, '-vn', '-acodec', 'libmp3lame',
                  '-ac', '1', '-ar', '16k', '-y', audio_path],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                encoding='utf-8', errors='replace'
+                encoding='utf-8', errors='replace', timeout=1800
             )
             if result.returncode == 0:
                 print(f"音频提取完成: {audio_path}")
@@ -1930,6 +1941,9 @@ class BilibiliKnowledgeBase:
             else:
                 print(f"音频提取失败 {bvid}: {result.stderr[:300]}")
                 return None
+        except subprocess.TimeoutExpired:
+            print(f"音频提取超时 {bvid}: {os.path.basename(video_path)}，超过 1800 秒未完成")
+            return None
         except Exception as e:
             print(f"音频提取失败 {bvid}: {e}")
             return None
@@ -2324,7 +2338,7 @@ class BilibiliKnowledgeBase:
         'full',下次 --process-queue 会重复下载处理。这里 INSERT OR IGNORE 补行。
         """
         try:
-            conn = sqlite3.connect(self.config["database_path"])
+            conn = _connect_db(self.config["database_path"])
             cursor = conn.cursor()
             cursor.execute("SELECT 1 FROM videos WHERE bvid = ?", (bvid,))
             if cursor.fetchone() is None:
@@ -2914,7 +2928,7 @@ class BilibiliKnowledgeBase:
                     pass
 
             # 根据模式过滤新视频
-            conn = sqlite3.connect(self.config["database_path"])
+            conn = _connect_db(self.config["database_path"])
             cursor = conn.cursor()
             new_videos = []
             new_latest_pub = last_pub
@@ -3015,7 +3029,7 @@ class BilibiliKnowledgeBase:
             return []
 
         known = {v.get("bvid") for v in videos if v.get("bvid")}
-        conn = sqlite3.connect(self.config["database_path"])
+        conn = _connect_db(self.config["database_path"])
         try:
             cursor = conn.cursor()
             cursor.execute("SELECT bvid FROM processing_jobs")
@@ -3130,7 +3144,7 @@ class BilibiliKnowledgeBase:
         """
         from core.pipeline import normalize_mode
 
-        conn = sqlite3.connect(self.config["database_path"])
+        conn = _connect_db(self.config["database_path"])
         cursor = conn.cursor()
 
         # 方式沿用：显式指定 > 博主订阅方式 > full
@@ -3180,7 +3194,7 @@ class BilibiliKnowledgeBase:
 
     def get_next_job(self) -> Optional[Dict]:
         """获取下一个待处理任务(按priority降序,created_at升序)"""
-        conn = sqlite3.connect(self.config["database_path"])
+        conn = _connect_db(self.config["database_path"])
         cursor = conn.cursor()
         cursor.execute('''
         SELECT id, bvid, uid, priority, estimated_seconds, retry_count, mode, output_root
@@ -3211,6 +3225,8 @@ class BilibiliKnowledgeBase:
         MAX_RETRIES = 3
         RETRY_DELAYS = [30, 60, 300]  # 秒,对应第1/2/3次重试
         results = {"processed": 0, "failed": 0, "skipped": 0, "retried": 0}
+        # 函数内局部 import：避免顶层循环依赖（engine_bridge 会反向 import 本模块的配置逻辑）
+        from core.engine_bridge import FATAL_CODES, NEEDS_USER_CODES
 
         while True:
             job = self.get_next_job()
@@ -3221,19 +3237,13 @@ class BilibiliKnowledgeBase:
             print(f"\n取到任务: {job['bvid']} (job_id={job['id']})")
 
             # 标记为运行中
-            conn = sqlite3.connect(self.config["database_path"])
+            conn = _connect_db(self.config["database_path"])
             cursor = conn.cursor()
             cursor.execute("UPDATE processing_jobs SET status='running', started_at=CURRENT_TIMESTAMP WHERE id=?", (job["id"],))
             conn.commit()
             conn.close()
 
-            # 计算超时
-            timeout = job["estimated_seconds"]
-            if timeout:
-                timeout = int(timeout * timeout_multiplier)
-                timeout = max(300, min(timeout, 1800))  # 5min~30min
-            else:
-                timeout = 900  # 默认15min
+            # 子进程超时已下沉到各自函数（ffmpeg 合并/提取音频里各自带 timeout=1800）
 
             # 动态覆盖 config 子目录(per-job output_root)
             # 注意:只切文件类目录,database_path 保持全局--
@@ -3250,11 +3260,13 @@ class BilibiliKnowledgeBase:
                 print(f"  [output_root override] {job_output_root}")
 
             start_time = time.time()
+            # 每轮处理前复位上一次流水线结果，避免读到上一个任务的残留 error_code/needs_user
+            self._last_pipeline_result = None
             try:
                 success = self.process_single_video(job["bvid"], stream_type=stream_type, process_mode=job_mode)
                 elapsed = int(time.time() - start_time)
 
-                conn = sqlite3.connect(self.config["database_path"])
+                conn = _connect_db(self.config["database_path"])
                 cursor = conn.cursor()
                 if success:
                     cursor.execute(
@@ -3266,30 +3278,55 @@ class BilibiliKnowledgeBase:
                     results["processed"] += 1
                     print(f"任务 {job['bvid']} 完成,耗时 {elapsed}秒")
                 else:
-                    rc = (job.get("retry_count") or 0) + 1
-                    if rc <= MAX_RETRIES:
-                        delay = RETRY_DELAYS[rc-1] if rc <= len(RETRY_DELAYS) else 300
+                    res = getattr(self, "_last_pipeline_result", None)
+                    code = (getattr(res, "error_code", "") or "") if res is not None else ""
+                    needs_user = bool(getattr(res, "needs_user", False)) if res is not None else False
+
+                    if needs_user or code in NEEDS_USER_CODES:
+                        # Cookie 失效/限流：不该重试，等用户换 Cookie 或错峰再来
                         cursor.execute(
-                            "UPDATE processing_jobs SET status='pending', retry_count=?, error_message='PROCESS_FAILED', started_at=NULL WHERE id=?",
-                            (rc, job["id"])
+                            "UPDATE processing_jobs SET status='needs_user', error_message=?, started_at=NULL WHERE id=?",
+                            (code, job["id"])
                         )
-                        print(f"任务 {job['bvid']} 失败,{delay}s后重试 (retry {rc}/{MAX_RETRIES})")
-                        conn.commit()
-                        conn.close()
-                        time.sleep(delay)
-                        results["retried"] += 1
-                    else:
-                        cursor.execute(
-                            "UPDATE processing_jobs SET status='permanent_failed', error_message='PROCESS_FAILED', completed_at=CURRENT_TIMESTAMP, actual_seconds=? WHERE id=?",
-                            (elapsed, job["id"])
-                        )
-                        print(f"任务 {job['bvid']} 重试{MAX_RETRIES}次均失败,已标记 permanent_failed")
+                        print(f"任务 {job['bvid']} 需要用户处理（Cookie 失效/限流，error_code={code}）：请更新 Cookie 或错峰重试，不自动重试")
                         conn.commit()
                         conn.close()
                         results["failed"] += 1
+                    elif code in FATAL_CODES:
+                        # 视频不存在/已删等无可挽回错误：直接终态，不重试
+                        cursor.execute(
+                            "UPDATE processing_jobs SET status='permanent_failed', error_message=?, completed_at=CURRENT_TIMESTAMP, actual_seconds=? WHERE id=?",
+                            (code, elapsed, job["id"])
+                        )
+                        print(f"任务 {job['bvid']} 致命错误（{code}）：已标记 permanent_failed，不重试")
+                        conn.commit()
+                        conn.close()
+                        results["failed"] += 1
+                    else:
+                        rc = (job.get("retry_count") or 0) + 1
+                        if rc <= MAX_RETRIES:
+                            delay = RETRY_DELAYS[rc-1] if rc <= len(RETRY_DELAYS) else 300
+                            cursor.execute(
+                                "UPDATE processing_jobs SET status='pending', retry_count=?, error_message='PROCESS_FAILED', started_at=NULL WHERE id=?",
+                                (rc, job["id"])
+                            )
+                            print(f"任务 {job['bvid']} 失败,{delay}s后重试 (retry {rc}/{MAX_RETRIES})")
+                            conn.commit()
+                            conn.close()
+                            time.sleep(delay)
+                            results["retried"] += 1
+                        else:
+                            cursor.execute(
+                                "UPDATE processing_jobs SET status='permanent_failed', error_message='PROCESS_FAILED', completed_at=CURRENT_TIMESTAMP, actual_seconds=? WHERE id=?",
+                                (elapsed, job["id"])
+                            )
+                            print(f"任务 {job['bvid']} 重试{MAX_RETRIES}次均失败,已标记 permanent_failed")
+                            conn.commit()
+                            conn.close()
+                            results["failed"] += 1
             except Exception as e:
                 elapsed = int(time.time() - start_time)
-                conn = sqlite3.connect(self.config["database_path"])
+                conn = _connect_db(self.config["database_path"])
                 cursor = conn.cursor()
                 rc = (job.get("retry_count") or 0) + 1
                 if rc <= MAX_RETRIES:
@@ -3324,7 +3361,7 @@ class BilibiliKnowledgeBase:
 
     def get_queue_status(self) -> Dict:
         """获取队列状态"""
-        conn = sqlite3.connect(self.config["database_path"])
+        conn = _connect_db(self.config["database_path"])
         cursor = conn.cursor()
         cursor.execute('''
         SELECT status, COUNT(*) as cnt FROM processing_jobs GROUP BY status
@@ -3352,7 +3389,7 @@ class BilibiliKnowledgeBase:
             return {"retried": 0, "jobs": [],
                     "message": "数据库不存在,无需重试"}
 
-        conn = sqlite3.connect(db)
+        conn = _connect_db(db)
         try:
             jobs = _select_failed_jobs(conn, bvids, limit)
             if not jobs:
@@ -3864,7 +3901,7 @@ def preview_retry_failed(config: dict, bvids: List[str] = None, limit: int = 0) 
     db = config.get("database_path")
     if not db or not os.path.isfile(db):
         return {"count": 0, "jobs": [], "database": db}
-    conn = sqlite3.connect(db)
+    conn = _connect_db(db)
     try:
         jobs = _select_failed_jobs(conn, bvids, limit)
         return {"count": len(jobs), "jobs": jobs, "database": db}

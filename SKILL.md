@@ -1,7 +1,7 @@
 ---
 name: bilibili-knowledge-base
 description: 自动构建 B 站视频个人知识库。输入 B 站视频链接/BV号/博主UID，自动下载视频或音频流、Whisper 语音转文字、LLM 生成结构化总结，存入 SQLite 知识库。支持 UP 主批量爬取与订阅更新、处理队列、yt-dlp 断点续传 fallback、412 限流退避。跨平台可移植（Windows/macOS/Linux），依赖按需加载，未装 torch/whisper 时下载与查询类命令仍可用。Use when 用户需要处理 B 站视频、下载 B 站视频/字幕、整理 B 站内容为笔记或知识库、订阅 B 站 UP 主更新、把视频转成文字稿。触发条件：B 站链接、BV 号、space.bilibili.com 主页、"下载这个视频"、"整理这个视频"、"提取字幕"、"订阅这个 UP 主"、"建知识库"等。
-version: 0.7.2
+version: 0.7.4
 ---
 
 # Bilibili Knowledge Base Skill
@@ -436,6 +436,8 @@ file_naming:
 
 ## 架构优化点
 
+> **想看历史演进**（QClaw 期：CP 拆分 → Python 重写 → 并入本 skill）：见 [`docs/04-QClaw期演进史.md`](docs/04-QClaw期演进史.md)。其中记录了 4 条仍然生效的踩坑教训。
+
 | 优化 | 说明 |
 |------|------|
 | **检查与处理分离** | `check_creator_updates` 只发现新视频入队，不直接触发 Whisper 处理 |
@@ -600,8 +602,8 @@ DATA_ROOT/
 改完代码想确认没弄坏东西，跑这一条即可：
 
 ```bash
-python -m pytest tests -q        # 全部 169 个单元测试（约 20 秒，离线可跑）
-python tests/smoke.py            # 冒烟检查（19 个用例，不需要 venv 里的 pytest）
+python -m pytest tests -q        # 全部 162 个单元测试（约 15 秒，离线可跑）
+python tests/smoke.py            # 冒烟检查（18 个用例，不需要 venv 里的 pytest）
 python tests/acceptance.py --with-llm   # 业务验收，15 个用例（约 4 分钟，需联网）
 ```
 
@@ -615,8 +617,11 @@ python tests/acceptance.py --with-llm   # 业务验收，15 个用例（约 4 �
 1. **博主信息接口限流**：`/x/space/acc/info`（获取博主名称/头像）需要登录凭证，失败时会自动用视频列表数据兜底（名称显示为 `UID_xxx`）
 2. **B站 412 限流**：WBI 签名接口频繁调用会触发 412。视频发现已改为双逻辑兜底——主逻辑（WBI 签名）被拦截时自动切换备选直连接口 `x/space/arc/search`；两条都失败才按 3s → 6s → 12s 退避重试（最多 3 次）。仍建议两次检查间隔不少于 10 分钟
 3. **Cookies 过期**：`SESSDATA` 过期后需重新从浏览器导出并更新 `cookies_file`
-4. **任务重试 3 次后进入 permanent_failed**：队列任务失败会按 30s → 60s → 300s 退避重试，
-   第 4 次仍失败就标记 `permanent_failed`，`get_next_job` 不会再取到它。想让它们重新排队用
+4. **队列失败按错误性质分流**（0.7.4 起）：
+   - `cookie_expired` / `rate_limited` → 任务置 `needs_user`，**不重试**，等你换 Cookie 或错峰再来；
+   - `video_not_found` 等致命错误 → 直接 `permanent_failed`，**不重试**；
+   - 其余临时失败才按 30s → 60s → 300s 退避重试，第 4 次仍失败标记 `permanent_failed`。
+   `get_next_job` 不会再取到这两种终态任务。想让它们重新排队用
    `--retry-failed`（重置状态与 `retry_count`）。⚠️ 若失败原因是缺 ffmpeg / whisper 这类环境问题，
    **先把环境修好再重试**，否则只是原样再失败一遍。
 5. **旧库的 processing_type 可能仍是 none**：从早期版本升级上来时，`processing_type` 字段是后加的，老记录的初始值都是 `none`。不影响使用——`process_single_video` 会把它们当"全新视频"重走一遍 existence check，由于文件实际存在，download/audio/transcript/summary 步骤会逐个跳过，最终按实际产物自动收敛到正确状态（见「处理类型状态机」的反推规则），**不会重复烧算力**。首次 re-run 后状态即正确。

@@ -217,7 +217,10 @@ def _connect(config: dict):
     db = (config or {}).get("database_path")
     if not db or not os.path.isfile(db):
         return None
-    return sqlite3.connect(db)
+    conn = sqlite3.connect(db, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
 
 
 # 表结构缓存：老库/测试库里可能缺某些列（例如 uid、duration），
@@ -309,7 +312,8 @@ def update_video(config: dict, bvid: str, **fields: Any) -> bool:
         )
         conn.commit()
         return True
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        print(f"[update_video] SQLite 写入失败: {e}")
         return False
     finally:
         conn.close()
@@ -384,7 +388,8 @@ def ensure_part_row(config: dict, bvid: str, page: int, **fields: Any) -> bool:
         )
         conn.commit()
         return True
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        print(f"[ensure_part_row] SQLite 写入失败: {e}")
         return False
     finally:
         conn.close()
@@ -408,7 +413,8 @@ def update_part(config: dict, bvid: str, page: int, **fields: Any) -> bool:
         )
         conn.commit()
         return True
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        print(f"[update_part] SQLite 写入失败: {e}")
         return False
     finally:
         conn.close()
@@ -467,7 +473,8 @@ def sync_video_status(config: dict, bvid: str, total: Optional[int] = None) -> O
             conn.execute("UPDATE videos SET processing_type = ? WHERE bvid = ?", (ptype, bvid))
         conn.commit()
         return target
-    except sqlite3.Error:
+    except sqlite3.Error as e:
+        print(f"[sync_video_status] SQLite 写入失败: {e}")
         return None
     finally:
         conn.close()
