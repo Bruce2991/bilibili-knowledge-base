@@ -4,6 +4,34 @@
 
 ---
 
+## [0.9.0] - 2026-12-09 — 阶段三：拆出底层模块（对外 API 不变）
+
+单文件主脚本 4762 行 → **3642 行**（-23.5%），底层能力拆为 4 个模块：
+
+| 新模块 | 行数 | 职责 |
+|---|---|---|
+| `core/config.py` | 755 | 配置加载/解析/写回、迷你 YAML 解析器、`init_config` / `config-get/set` |
+| `core/exe.py` | 145 | 外部可执行探测（`find_executable` / `ensure_on_path`），全仓唯一实现 |
+| `core/llm.py` | 232 | 提示词生成、LLM 端点构建与调用、错误友好化 |
+| `core/bili_http.py` | 170 | 依赖守卫、`_http_get`、接口数据归一化（pages/season/日期/分P 参数） |
+
+### 改动
+- 均为**搬运式重构**：函数签名、默认值、报错文案、端点顺序、超时、重试次数全部不变。
+- 主脚本保留同名 re-export（含下划线私有名），`tests/` 与 `scripts/` 的引用**一行未改**。
+- `core/llm.call_llm` 为纯函数，实例状态（`last_llm_error`）仍留在类里，通过回调写出，行为与旧实现一致。
+- 消除上一轮遗留的可执行探测副本重复，`find_executable` 全仓现在**只有 1 份**。
+
+### 新增测试
+- `tests/pipeline/test_config_module.py`、`test_llm_module.py`、`test_bili_http_module.py`：守护 re-export 一致性与「不反向依赖主脚本」。
+
+### 测试
+- `pytest tests/pipeline`：**177 passed**（0.8.0 时 167）。
+- `tests/smoke.py`：18 通过 / 0 失败。
+
+> 未拆的部分：类方法（下载/B站业务 API）与 CLI 层（`build_parser` / `cmd_*`）仍在主脚本内，属于下一阶段可选项。
+
+---
+
 ## [0.8.0] - 2026-12-08 — 交付复用硬化（阶段一 + 阶段二）
 
 ### 修复（阶段一）

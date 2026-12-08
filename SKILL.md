@@ -1,7 +1,7 @@
 ---
 name: bilibili-knowledge-base
 description: B站视频知识库：下载视频或字幕、Whisper转写、LLM总结入库，支持UP主批量与订阅更新。触发：B站链接/BV号/UP主页。
-version: 0.8.0
+version: 0.9.0
 ---
 
 # Bilibili Knowledge Base Skill
@@ -605,7 +605,7 @@ DATA_ROOT/
 改完代码想确认没弄坏东西，跑这一条即可：
 
 ```bash
-python -m pytest tests -q        # 全部 162 个单元测试（约 15 秒，离线可跑）
+python -m pytest tests -q        # 全部 177 个单元测试（约 16 秒，离线可跑）
 python tests/smoke.py            # 冒烟检查（18 个用例，不需要 venv 里的 pytest）
 python tests/acceptance.py --with-llm   # 业务验收，15 个用例（约 4 分钟，需联网）
 ```
