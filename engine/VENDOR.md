@@ -7,7 +7,7 @@
 | 项 | 值 |
 |---|---|
 | 原 skill | `bilibili-content-processor` v1.4.1 |
-| 原路径 | `F:\openclaw-launcher\_internal\instance\openclaw\.openclaw\skills\bilibili-content-processor` |
+| 原路径 | `<OpenClaw skills 目录>\bilibili-content-processor`（搬运时所在位置） |
 | 搬运日期 | 2026-11-18 |
 | 搬运方式 | 整包 `cp -r`，仅删除运行数据与本机配置 |
 

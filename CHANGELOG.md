@@ -317,7 +317,7 @@ URL 解析、退出码、数据完整性），修掉测出的 5 个问题。
 
 ### 适配
 - 对齐 WorkBuddy skill 规范（`name` / `description` / `user-invocable` / `version`），
-  已实测安装于 `~/.workbuddy/skills/bilibili-knowledge-base` 并可用
+  已实测安装于 `<skills 目录>/bilibili-knowledge-base` 并可用
 - `python-env.txt` 改为运行时由 `run.py` 自动生成，不再预置（避免带入本机路径）
 
 ---
