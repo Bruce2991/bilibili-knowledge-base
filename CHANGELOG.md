@@ -4,6 +4,24 @@
 
 ---
 
+## [0.9.1] - 2026-12-09 — 清理两处小债（路径展开唯一化 / 删除死引用）
+
+### 修复
+- **路径展开只剩一份实现**：`_expand` 原本在 `core/config.py` 与 `core/exe.py` 各一份（逐字相同）。现统一到 `core/paths.py` 的 `expand_path()`，两处改为 import，保留 `_expand` 别名以兼容旧调用点。
+  - 业务影响：`~/`、`%ENV%/`、相对路径的展开规则不会再出现「同一份配置、两处理解不同」的隐惠。
+- **删除从未使用的 `ThreadPoolExecutor` 引用**（import 1 次、使用 0 次）。
+  - 业务影响：不再让人误以为下载支持并发；`download.max_concurrent` 配置的「调大不生效」已在文档注明。
+
+### 文档
+- `SKILL.md` 自测章节新增硬规则：**发布/交付前必须跑一次 `tests/acceptance.py`（联网）**，并说明为什么离线测试不够、以及 `--skip-network` 的用途。
+
+### 测试
+- `pytest tests/pipeline`：177 passed。
+- `tests/smoke.py`：18 通过 / 0 失败。
+- 额外抽查：`core.config._expand`、`core.exe._expand` 与 `core.paths.expand_path` 为同一对象；`~/`、`%TEMP%/` 展开行为正常。
+
+---
+
 ## [0.9.0] - 2026-12-09 — 阶段三：拆出底层模块（对外 API 不变）
 
 单文件主脚本 4762 行 → **3642 行**（-23.5%），底层能力拆为 4 个模块：

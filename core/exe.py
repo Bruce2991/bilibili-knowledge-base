@@ -7,8 +7,8 @@
 - `_read_env` / `_platform_search_dirs`（辅助）
 - `find_executable` / `ensure_on_path`（对外能力）
 
-本模块只依赖标准库；`PROJECT_ROOT` 与 `_expand` 在这里独立计算/实现，
-不 import core.config（否则 core.config 反向 import 本模块会形成循环依赖）。
+本模块只依赖标准库 + `core.paths`（取路径展开实现）；不复刻 `_expand`，
+也不 import core.config（否则 core.config 反向 import 本模块会形成循环依赖）。
 """
 
 import glob
@@ -17,19 +17,7 @@ import shutil
 import sys
 from typing import List, Optional
 
-
-def _expand(path: str) -> str:
-    """统一展开 ~ / 环境变量 / 相对路径,并归一化为绝对路径。
-
-    与 core.config._expand 行为一致;这里独立实现,使本模块只依赖标准库,
-    否则 core.config 反向 import 本模块会形成循环依赖。
-    """
-    if not path:
-        return path
-    path = os.path.expanduser(os.path.expandvars(str(path)))
-    if not os.path.isabs(path):
-        path = os.path.abspath(os.path.join(os.getcwd(), path))
-    return os.path.normpath(path)
+from core.paths import _expand
 
 
 # ==================== 外部可执行文件跨平台探测 ====================

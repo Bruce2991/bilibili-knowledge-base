@@ -18,6 +18,27 @@ import os
 import re
 from typing import Any, Optional
 
+
+def expand_path(path: str) -> str:
+    """统一展开 `~` / 环境变量 / 相对路径，并归一化为绝对路径。
+
+    允许配置里写 `D:/xxx` 或 `~/bilibili` 或 `%DATA%/bilibili` 或相对路径，
+    避免 Windows 下 JSON 双反斜杠转义带来的手滑。
+
+    全项目唯一实现：`core.config` 与 `core.exe` 都从这里取，
+    避免两处展开规则各自漂移，导致「同一份配置、两处理解不同」。
+    """
+    if not path:
+        return path
+    path = os.path.expanduser(os.path.expandvars(str(path)))
+    if not os.path.isabs(path):
+        path = os.path.abspath(os.path.join(os.getcwd(), path))
+    return os.path.normpath(path)
+
+
+# 兼容旧名字（内部私有调用点多，保留别名避免大范围改名）
+_expand = expand_path
+
 # 标题在文件名里保留多少个字符（按字符数，不是字节）
 TITLE_LIMIT = 20
 

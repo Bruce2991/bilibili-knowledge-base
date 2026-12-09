@@ -11,7 +11,7 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.paths import DEFAULT_TEMPLATES
+from core.paths import DEFAULT_TEMPLATES, _expand
 from core.exe import find_executable, ensure_on_path
 
 
@@ -38,20 +38,6 @@ def _user_config_dir() -> str:
     else:
         base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return os.path.join(base, "bilibili-knowledge-base")
-
-
-def _expand(path: str) -> str:
-    """统一展开 ~ / 环境变量 / 相对路径,并归一化为绝对路径。
-
-    允许配置里写 "D:/xxx" 或 "~/bilibili" 或 "%DATA%/bilibili" 或相对路径,
-    避免 Windows 下 JSON 双反斜杠转义带来的手滑。
-    """
-    if not path:
-        return path
-    path = os.path.expanduser(os.path.expandvars(str(path)))
-    if not os.path.isabs(path):
-        path = os.path.abspath(os.path.join(os.getcwd(), path))
-    return os.path.normpath(path)
 
 
 def find_config_file(explicit: str = None) -> Optional[str]:

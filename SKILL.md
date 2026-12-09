@@ -1,7 +1,7 @@
 ---
 name: bilibili-knowledge-base
 description: B站视频知识库：下载视频或字幕、Whisper转写、LLM总结入库，支持UP主批量与订阅更新。触发：B站链接/BV号/UP主页。
-version: 0.9.0
+version: 0.9.1
 ---
 
 # Bilibili Knowledge Base Skill
@@ -609,6 +609,10 @@ python -m pytest tests -q        # 全部 177 个单元测试（约 16 秒，离
 python tests/smoke.py            # 冒烟检查（18 个用例，不需要 venv 里的 pytest）
 python tests/acceptance.py --with-llm   # 业务验收，15 个用例（约 4 分钟，需联网）
 ```
+
+> ⚠️ **发布/交付前必须跑一次 `tests/acceptance.py`**。离线测试只能证明「逻辑没坏」，
+> 证明不了「真实下载链路可用」——B 站风控退避、断点续传、多 P 落盘这些只在联网时才暴露。
+> 只想快速自检时可用 `tests/acceptance.py --skip-network`（只验本地项）。
 
 - **全程隔离**：用临时目录当 `data_root` 与临时配置文件，**不会碰真实数据**
 - **离线可跑**：`tests/` 与 `smoke.py` 不需要网络；ffmpeg / whisper / bilibili_api 装了就顺带验证，没装也能通过
