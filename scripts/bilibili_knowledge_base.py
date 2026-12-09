@@ -80,6 +80,8 @@ from core.llm import (  # noqa: E402 —— 依赖上面的 sys.path 设置
 )
 from core.bili_http import (  # noqa: E402 —— 依赖上面的 sys.path 设置
     MissingDependency,
+    RATE_LIMIT_DELAYS,
+    RATE_LIMIT_STATUS,
     _MISSING_HINT,
     _http_get,
     _norm_pages,
@@ -972,25 +974,42 @@ class BilibiliKnowledgeBase:
 
     def _download_file(self, url: str, output_path: str, referer: str = "https://www.bilibili.com/", retries: int = 3, fallback_url: str = None, fallback_mode: str = "auto") -> bool:
         """下载文件(带重试和进度)。requests 失败/停滞时自动切换 yt-dlp fallback。
+
         fallback_url: yt-dlp 使用的页面 URL(如 https://www.bilibili.com/video/BVxxx)
         fallback_mode: 'video'=纯视频 / 'audio'=纯音频 / 'full'=完整音视频 / 'auto'=按 output_path 后缀推断
+
+        限流(403/412/429/567)按指数退避等待(15s/45s/90s):B 站限流通常要 30 秒以上才恢复,
+        原来的 2s/4s/6s 会让三次重试全撞在同一个限流窗口内。退避耗尽后交给 yt-dlp fallback。
         """
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Referer": referer,
-            # B站 CDN(TencentEdgeOne) 对不带 Range 的整段请求直接返 567，
-            # 带 Range 才返回 206；统一按分段请求下载，避免 567 死循环。
+            # B站 CDN(TencentEdgeOne) 对不带 Range 的整段请求直接返 567,
+            # 带 Range 才返回 206;统一按分段请求下载,避免 567 死循环。
             "Range": "bytes=0-",
         }
 
         for attempt in range(1, retries + 1):
+            response = None
             try:
                 print(f"下载中({attempt}/{retries}): {os.path.basename(output_path)}")
 
                 response = _http_get(url, headers=headers, stream=True, timeout=(20, 30))
+                status = response.status_code
 
-                if response.status_code not in (200, 206):
-                    print(f"HTTP {response.status_code},{2000 * attempt}ms后重试..")
+                # 限流类状态码:指数退避,不要用秒级短等待
+                if status in RATE_LIMIT_STATUS:
+                    delay = RATE_LIMIT_DELAYS[min(attempt - 1, len(RATE_LIMIT_DELAYS) - 1)]
+                    print(f"HTTP {status}(疑似限流),{delay}s后重试..")
+                    response.close()
+                    response = None
+                    time.sleep(delay)
+                    continue
+
+                if status not in (200, 206):
+                    print(f"HTTP {status},{2000 * attempt}ms后重试..")
+                    response.close()
+                    response = None
                     time.sleep(2 * attempt)
                     continue
 
@@ -1021,15 +1040,22 @@ class BilibiliKnowledgeBase:
             except Exception as e:
                 print(f"\n下载失败: {e}")
                 if os.path.exists(output_path):
-                    os.remove(output_path)
+                    try:
+                        os.remove(output_path)
+                    except OSError:
+                        pass
                 if attempt < retries:
                     time.sleep(2 * attempt)
-                else:
-                    # requests 重试耗尽,自动切换 yt-dlp fallback
-                    if fallback_url:
-                        return self._download_with_ytdlp(fallback_url, output_path, fallback_mode)
-                    return False
+            finally:
+                if response is not None:
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
 
+        # requests 三次都没成:交给 yt-dlp 兜底(带 cookies + 断点续传)
+        if fallback_url:
+            return self._download_with_ytdlp(fallback_url, output_path, fallback_mode)
         return False
 
     def _download_with_ytdlp(self, url: str, output_path: str, mode: str = "auto") -> bool:
@@ -1062,6 +1088,10 @@ class BilibiliKnowledgeBase:
             os.makedirs(out_dir, exist_ok=True)
 
             cmd = list(yt_dlp_cmd) + ["-f", fmt, "-o", output_path] + merge_args
+            # B 站 CDN（TencentEdgeOne）对不带 Range 的整段请求返 567。
+            # yt-dlp 默认首请求不带 Range，会直接吃到 567 然后放弃；
+            # 强制分块（每块 10MB）让它每次请求都带 Range，从而拿到 206。
+            cmd += ["--http-chunk-size", "10M"]
             cookies_file = self.config.get("cookies_file", "")
             if cookies_file and os.path.exists(cookies_file):
                 cmd += ["--cookies", cookies_file]
@@ -1071,7 +1101,7 @@ class BilibiliKnowledgeBase:
 
             print(f"[yt-dlp fallback] 开始下载: {os.path.basename(output_path)}")
             result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    timeout=600)
+                                    timeout=1800)
             if result.returncode != 0:
                 err_text = _decode_subprocess_output(result.stderr)
                 print(f"[yt-dlp fallback] 失败 rc={result.returncode}: {err_text[-300:]}")

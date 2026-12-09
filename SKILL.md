@@ -1,7 +1,7 @@
 ---
 name: bilibili-knowledge-base
 description: B站视频知识库：下载视频或字幕、Whisper转写、LLM总结入库，支持UP主批量与订阅更新。触发：B站链接/BV号/UP主页。
-version: 0.9.1
+version: 0.9.2
 ---
 
 # Bilibili Knowledge Base Skill
@@ -301,7 +301,7 @@ python scripts/run.py --enqueue BV1xx411c7mD --mode subtitle --output-root "E:\\
 依赖按体积拆成两组，**按需安装**（新机器可先只装核心依赖）：
 
 ```bash
-# 核心依赖（< 5MB）—— 下载、队列、订阅、字幕通道够用了
+# 核心依赖（约 8 MB）—— 下载、队列、订阅、字幕通道够用了
 pip install -r requirements-core.txt
 
 # 语音转写依赖（~800MB）—— 只有需要 Whisper 转写时才装
@@ -605,7 +605,7 @@ DATA_ROOT/
 改完代码想确认没弄坏东西，跑这一条即可：
 
 ```bash
-python -m pytest tests -q        # 全部 177 个单元测试（约 16 秒，离线可跑）
+python -m pytest tests -q        # 全部 180 个单元测试（约 16 秒，离线可跑）
 python tests/smoke.py            # 冒烟检查（18 个用例，不需要 venv 里的 pytest）
 python tests/acceptance.py --with-llm   # 业务验收，15 个用例（约 4 分钟，需联网）
 ```
@@ -623,6 +623,7 @@ python tests/acceptance.py --with-llm   # 业务验收，15 个用例（约 4 �
 
 1. **博主信息接口限流**：`/x/space/acc/info`（获取博主名称/头像）需要登录凭证，失败时会自动用视频列表数据兜底（名称显示为 `UID_xxx`）
 2. **B站 412 限流**：WBI 签名接口频繁调用会触发 412。视频发现已改为双逻辑兜底——主逻辑（WBI 签名）被拦截时自动切换备选直连接口 `x/space/arc/search`；两条都失败才按 3s → 6s → 12s 退避重试（最多 3 次）。仍建议两次检查间隔不少于 10 分钟
+   **下载层**（0.9.2 起）：遇到 403 / 412 / 429 / 567 按 **15s → 45s → 90s** 退避（原来的 2s/4s/6s 全部撞在同一个限流窗口内）；退避耗尽后自动转 **yt-dlp fallback**（带 cookies + 断点续传）。yt-dlp 已列入 `requirements-core.txt`，新机器安装时会一并装上
 3. **Cookies 过期**：`SESSDATA` 过期后需重新从浏览器导出并更新 `cookies_file`
 4. **队列失败按错误性质分流**（0.7.4 起）：
    - `cookie_expired` / `rate_limited` → 任务置 `needs_user`，**不重试**，等你换 Cookie 或错峰再来；

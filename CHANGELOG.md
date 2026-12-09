@@ -4,6 +4,30 @@
 
 ---
 
+## [0.9.2] - 2026-12-09 — 下载限流退避 + yt-dlp fallback 真正可用
+
+> 起因：0.9.1 首次真实执行 `tests/acceptance.py`，`M3 只下视频` 与 `F1 全流程` 失败（视频流 HTTP 403）。定位为 B 站瞬时限流，但暴露出两个真缺陷。
+
+### 修复
+- **限流退避从秒级改为指数级**：403 / 412 / 429 / 567 现在按 **15s → 45s → 90s** 等待（原来 2s/4s/6s，三次重试全撞在同一个限流窗口内）。常量放在 `core/bili_http.py`（`RATE_LIMIT_STATUS` / `RATE_LIMIT_DELAYS`），主脚本引用。
+- **退避耗尽后必定尝试 yt-dlp fallback**：原实现只在「异常」分支才 fallback，状态码全部不符时直接返回 False，设计中的保险丝实际上不起作用。现在循环结束后统一转 fallback。
+- **响应对象正确释放**：失败/限流分支先 `close()` 再重试，避免连接泄漏。
+- **yt-dlp 变为核心依赖**：`requirements-core.txt` 新增 `yt-dlp>=2025.1.1`。此前它只作为「外部可选工具」写在注释里，实际未安装，fallback 是断的。
+
+### 新增测试
+- `tests/pipeline/test_download_backoff.py`：3 个离线用例——限流走 15/45 秒退避后成功、三次限流耗尽转 yt-dlp、非限流状态码仍走短退避。
+
+### 验证记录
+- `tests/acceptance.py`（联网，实际下载）：**15 通过 / 0 失败 / 0 跳过**，耗时 266s（修复前 892s，且 13/2）。
+- 修复前的两个失败 `M3 只下视频` / `F1 全流程` 已转 PASS；`I1` 随之恢复。
+- yt-dlp fallback 函数级验证：修复前 `HTTP 567 ... Giving up after 10 retries`；修复后 70.1 MB 成功下载。
+
+### 测试
+- `pytest tests/pipeline`：**180 passed**（原 177 + 新增 3）。
+- `tests/acceptance.py`（联网）：见下方验证记录。
+
+---
+
 ## [0.9.1] - 2026-12-09 — 清理两处小债（路径展开唯一化 / 删除死引用）
 
 ### 修复

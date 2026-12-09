@@ -30,6 +30,12 @@ curl_cffi>=0.7.0
 # Optional: a built-in minimal parser is used when PyYAML is absent.
 pyyaml>=6.0
 
+# Download fallback. When Bilibili's CDN rate-limits direct requests
+# (HTTP 403 / 412 / 429 / 567), requests retry with long backoff and then
+# hand over to yt-dlp (with cookies + resume). Without this package the
+# fallback is a no-op and rate-limited downloads fail outright.
+yt-dlp>=2025.1.1
+
 # ---- Embedded subtitle engine (engine/) runtime deps ----
 # Keep in sync with engine/requirements.txt. If any of these is missing the
 # engine fails to import and the pipeline reports error_code=engine_missing.
@@ -58,7 +64,8 @@ click>=8.1
 #             Windows: winget install Gyan.FFmpeg
 #             macOS:   brew install ffmpeg
 #             Linux:   sudo apt install ffmpeg
-#   yt-dlp  - optional, download fallback
-#             pip install -U yt-dlp  (or set BILIKB_YT_DLP_PATH)
+#   yt-dlp  - declared ABOVE as a Python package (download fallback).
+#             A standalone binary also works: set BILIKB_YT_DLP_PATH or
+#             config yt_dlp_path to point at it.
 #   node    - optional, only for --subtitle-only
 # =============================================================

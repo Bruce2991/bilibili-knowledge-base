@@ -13,6 +13,14 @@ from datetime import datetime
 from typing import Dict, List, Optional
 
 
+# B 站限流类状态码：403/412 是风控，429 是明确限流，567 是 CDN 拒绝（无 Range 时会出现）。
+# 这四类不要用秒级短退避：B 站限流窗口通常要 30 秒以上才恢复。
+RATE_LIMIT_STATUS = frozenset({403, 412, 429, 567})
+
+# 限流时的退避序列（秒）。第 N 次重试取第 N 项，超出取最后一项（保持长等待）。
+RATE_LIMIT_DELAYS = (15, 45, 90)
+
+
 # ==================== 延迟导入工具 ====================
 _MISSING_HINT = {
     "requests": "pip install requests",
